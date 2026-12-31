@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+# Minimal NVIDIA CUDA 12.4 container for Core 0 Sidecar Pack-Forge on 4x RTX 3090 (sm_86).
+# Build:
+#   docker build -f core0_lab/sidecar_forge/Dockerfile.cuda3090 -t core0-sidecar-forge:cuda3090 .
+
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+LABEL org.opencontainers.image.title="Core 0 Sidecar Pack-Forge (CUDA 12.4 sm_86)" \
+      org.opencontainers.image.description="Portable 4x RTX 3090 sidecar trainer for Core0-500M" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TOKENIZERS_PARALLELISM=false \
+    TORCH_CUDA_ARCH_LIST="8.6" \
+    PIP_NO_CACHE_DIR=1
+
+# Minimal runtime utilities (procps provides pkill -TERM -P 1 for clean curfew stop).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        git \
+        procps \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pinned Python dependencies (zero bloat; torch 2.5.1+cu124 comes from base image).
+# Includes pyarrow + zstandard so pack_sidecar_shards.py runs seamlessly in the same container.
+RUN pip install --no-cache-dir \
+        numpy==1.26.4 \
+        pyarrow==18.1.0 \
+        zstandard==0.23.0 \
+        safetensors==0.4.5 \
+        tokenizers==0.20.3 \
+        huggingface_hub==0.26.5 \
+        datasets==3.1.0
+
+WORKDIR /workspace
+
+# Non-root friendly default tmp/cache paths (caller mounts repo at /workspace:ro).
+ENV HOME=/tmp \
+    HF_HOME=/tmp/hf_cache
+
+ENTRYPOINT ["bash"]

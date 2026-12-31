@@ -14,6 +14,7 @@ __pycache__/
 *.u64
 *.npy
 *.zst
+!core0_lab/tokenizer_64k/sealed_vault_signatures.bin.zst
 *.tar.gz
 .pytest_cache/
 .mypy_cache/
