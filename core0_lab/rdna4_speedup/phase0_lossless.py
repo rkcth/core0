@@ -80,7 +80,17 @@ from core0_lab.pack_forge.trunk_backbone import (
     TrunkConfig,
     _apply_rope,
     _committed_kv_gqa_attention,
+    _gqa_attention_dispatch,
 )
+
+# Module-level optional Triton import (zero GPU init on CPU; keeps `tl` in module globals
+# so Triton 3.1.0's AST resolver never raises `NameError: tl is not defined`!).
+try:
+    import triton
+    import triton.language as tl
+except Exception:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # 1. Vectorized CPU NumPy BOS + System Header Mask (Zero GPU Sync, Zero Loop)
@@ -179,19 +189,12 @@ def vectorized_bos_sys_mask_tensor(
 
 
 # ---------------------------------------------------------------------------
-# 2. Deterministic Kahan-FP32 Segmented Reduction (CPU/GPU + Triton 3.8)
+# 2. Deterministic Kahan-FP32 Segmented Reduction (CPU/GPU + Triton 3.1+)
 # ---------------------------------------------------------------------------
 
 _TRITON_KAHAN_KERNEL = None
 
-
-def _get_triton_kahan_kernel():
-    """Lazily compile Triton Kahan-FP32 segment reduce kernel ONLY on GPU runs."""
-    global _TRITON_KAHAN_KERNEL
-    if _TRITON_KAHAN_KERNEL is not None:
-        return _TRITON_KAHAN_KERNEL
-    import triton
-    import triton.language as tl
+if triton is not None and tl is not None:
 
     @triton.jit
     def _kahan_seg_reduce_kernel(
@@ -273,6 +276,20 @@ def _get_triton_kahan_kernel():
             tl.store(partial_s_ptr + cid * stride_out_n + d_offs_i64, s, mask=d_mask)
             tl.store(partial_c_ptr + cid * stride_out_n + d_offs_i64, c, mask=d_mask)
 
+else:
+    _kahan_seg_reduce_kernel = None
+    _kahan_chunk_reduce_kernel = None
+
+
+def _get_triton_kahan_kernel():
+    """Return module-level Triton Kahan-FP32 segment reduce kernels (Triton 3.1+ safe)."""
+    global _TRITON_KAHAN_KERNEL
+    if _TRITON_KAHAN_KERNEL is not None:
+        return _TRITON_KAHAN_KERNEL
+    if triton is None or tl is None or _kahan_seg_reduce_kernel is None or _kahan_chunk_reduce_kernel is None:
+        raise RuntimeError(
+            "Triton is not available in this environment; cannot launch Triton Kahan-FP32 kernels."
+        )
     _TRITON_KAHAN_KERNEL = (_kahan_seg_reduce_kernel, _kahan_chunk_reduce_kernel)
     return _TRITON_KAHAN_KERNEL
 
@@ -399,7 +416,11 @@ def kahan_fp32_segment_reduce(
     cur_vals = grads[order].to(torch.float32).contiguous()
 
     uniq_ids, counts = torch.unique_consecutive(cur_ids, return_counts=True)
-    want_triton = cur_vals.is_cuda if use_triton is None else (bool(use_triton) and cur_vals.is_cuda)
+    want_triton = (
+        (cur_vals.is_cuda and triton is not None and tl is not None)
+        if use_triton is None
+        else (bool(use_triton) and cur_vals.is_cuda)
+    )
 
     if want_triton:
         seg_kernel, chunk_kernel = _get_triton_kahan_kernel()
@@ -1491,23 +1512,13 @@ class FusedGroupedQueryAttention(nn.Module):
             k = _apply_rope(self.k_norm(k), cos.to(k.dtype), sin.to(k.dtype))
 
         kv_out = (k, v)
-        if attn_mask is not None:
-            attn = F.scaled_dot_product_attention(
-                q,
-                k.to(q.dtype),
-                v.to(q.dtype),
-                attn_mask=attn_mask,
-                is_causal=False,
-                enable_gqa=(self.num_groups > 1),
-            )
-        else:
-            attn = F.scaled_dot_product_attention(
-                q,
-                k.to(q.dtype),
-                v.to(q.dtype),
-                is_causal=True,
-                enable_gqa=(self.num_groups > 1),
-            )
+        attn = _gqa_attention_dispatch(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            enable_gqa=(self.num_groups > 1),
+        )
         attn = attn.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_dim)
         return self.w_o(attn), kv_out
 

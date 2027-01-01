@@ -2186,6 +2186,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Enable intra-sequence <eod> block-diagonal causal attention masking + <eod> Engram n-gram reset.",
     )
     p.add_argument(
+        "--eod-attn-backend",
+        choices=["auto", "flex", "dense"],
+        default="auto",
+        help="Attention mask backend when --eod-doc-masking is enabled (auto selects O(S) FlexAttention BlockMask on GPU for S>=128).",
+    )
+    p.add_argument(
         "--mask-lat-slot-engram",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -2403,6 +2409,9 @@ def run_m3_training(args: argparse.Namespace) -> Dict[str, Any]:
             trunk_p2_overrides["use_lifecycle_taps"] = True
         if bool(getattr(args, "eod_doc_masking", False)):
             trunk_p2_overrides["eod_doc_masking"] = True
+        eod_backend_req = str(getattr(args, "eod_attn_backend", "auto"))
+        if eod_backend_req != "auto":
+            trunk_p2_overrides["eod_attn_backend"] = eod_backend_req
         if float(getattr(args, "engram_dropout", 0.0)) > 0.0:
             trunk_p2_overrides["engram_dropout"] = float(args.engram_dropout)
 

@@ -976,6 +976,274 @@ class TestPhase2UpgradesCPU(unittest.TestCase):
                 self.assertIsNotNone(ab_rep["armB_eval"]["results_by_r"][r_k]["top1_hard_nll"])
                 self.assertIsNotNone(ab_rep["armB_eval"]["results_by_r"][r_k]["top5_hard_nll"])
 
+    # ------------------------------------------------------------------
+    # 7. Ampere / PyTorch 2.5.1 / Triton 3.1.0 / Flex EOD Compatibility
+    # ------------------------------------------------------------------
+    def test_07_ampere_compat_triton31_uint32_and_eod_flex_dispatch(self) -> None:
+        import ast
+        import warnings
+        from collections import OrderedDict
+        from unittest import mock
+
+        from core0_lab.pack_forge.trunk_backbone import (
+            EOD_FLEX_MIN_SEQ_LEN,
+            _EodFlexMask,
+            build_eod_attention_mask,
+            build_eod_doc_ids,
+            is_flex_attention_available,
+            resolve_eod_attn_backend,
+        )
+        from core0_lab.rdna4_speedup import phase0_lossless
+        from core0_lab.tandem_wsd.wsd_trainer import (
+            _restore_engram_state,
+            _snapshot_engram_state,
+            load_atomic_checkpoint,
+            pack_uint32_for_save,
+            save_atomic_checkpoint,
+            unpack_uint32_from_load,
+        )
+
+        # (7a) Triton 3.1.0 module-level `tl` symbol & zero-closure AST verification
+        self.assertIn("triton", phase0_lossless.__dict__)
+        self.assertIn("tl", phase0_lossless.__dict__)
+        self.assertFalse(torch.cuda.is_initialized(), "CPU import must never initialize CUDA/ROCm!")
+
+        src_path = Path(phase0_lossless.__file__)
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        getter_nodes = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == "_get_triton_kahan_kernel"
+        ]
+        self.assertEqual(len(getter_nodes), 1, "Expected single _get_triton_kahan_kernel definition")
+        local_triton_imports = [
+            n for n in ast.walk(getter_nodes[0])
+            if isinstance(n, (ast.Import, ast.ImportFrom))
+            and any(
+                (alias.name.startswith("triton") or alias.asname == "tl")
+                for alias in getattr(n, "names", ())
+            )
+        ]
+        self.assertEqual(
+            local_triton_imports,
+            [],
+            "_get_triton_kahan_kernel must NOT locally import triton/tl (breaks Triton 3.1.0 AST resolver)!",
+        )
+
+        if phase0_lossless.triton is not None and phase0_lossless.tl is not None:
+            seg_k, chunk_k = phase0_lossless._get_triton_kahan_kernel()
+            for kernel in (seg_k, chunk_k):
+                py_fn = getattr(kernel, "fn", kernel)
+                self.assertIsNone(
+                    py_fn.__closure__,
+                    f"Triton kernel {py_fn.__name__} must have zero closure vars for Triton 3.1.0!",
+                )
+                self.assertIs(
+                    py_fn.__globals__.get("tl"),
+                    phase0_lossless.tl,
+                    f"Triton kernel {py_fn.__name__} must bind `tl` from module globals!",
+                )
+
+        # CPU kahan_fp32_segment_reduce still runs cleanly with zero GPU touch
+        r_ids = torch.tensor([3, 1, 3, 1, 3], dtype=torch.int64)
+        r_vals = torch.randn(5, 8, dtype=torch.float32)
+        u_ids, u_sums = phase0_lossless.kahan_fp32_segment_reduce(r_ids, r_vals)
+        self.assertEqual(u_ids.tolist(), [1, 3])
+        self.assertTrue(torch.allclose(u_sums[0], r_vals[1] + r_vals[3], atol=1e-6))
+        self.assertTrue(torch.allclose(u_sums[1], r_vals[0] + r_vals[2] + r_vals[4], atol=1e-6))
+
+        # (7b) PyTorch 2.5.1 uint32 serialization round-trip (ZERO raw uint32 emitted to torch.save!)
+        def _find_uint32_paths(obj, prefix="root"):
+            found = []
+            if isinstance(obj, torch.Tensor):
+                if obj.dtype == torch.uint32:
+                    found.append(prefix)
+            elif isinstance(obj, dict):
+                for k, v in obj.items():
+                    found.extend(_find_uint32_paths(v, f"{prefix}.{k}"))
+            elif isinstance(obj, (list, tuple)):
+                for i, v in enumerate(obj):
+                    found.extend(_find_uint32_paths(v, f"{prefix}[{i}]"))
+            return found
+
+        high_bit_u32 = torch.tensor(
+            [0, 1, 65535, (1 << 31) - 1, 1 << 31, (1 << 32) - 1],
+            dtype=torch.int64,
+        ).to(torch.uint32)
+        non_contig_u32 = high_bit_u32[::2]
+        empty_u32 = torch.empty((0,), dtype=torch.uint32)
+        float_keep = torch.randn(4, 4, dtype=torch.float32)
+
+        ecfg = EngramConfig(
+            tier=1, vocab_size=64, num_heads=2, head_dim=8,
+            rows_per_head=32, bloom_counters=32, bloom_hashes=1, bloom_threshold=1,
+        )
+        eng = MultiHeadEngramTable(ecfg)
+        eng_snap = _snapshot_engram_state(eng)
+        self.assertEqual(eng_snap["state_dict"]["canon_lut"].dtype, torch.uint32)
+
+        payload = {
+            "od": OrderedDict([("lut", high_bit_u32), ("weights", float_keep)]),
+            "nested_list": [non_contig_u32, (empty_u32, 42)],
+            "tier1_engram": eng_snap,
+        }
+
+        packed = pack_uint32_for_save(payload)
+        self.assertEqual(_find_uint32_paths(packed), [], "pack_uint32_for_save leaked raw torch.uint32!")
+        # Zero-copy for non-uint32 tensors & caller payload not mutated
+        self.assertIs(packed["od"]["weights"], float_keep)
+        self.assertEqual(payload["od"]["lut"].dtype, torch.uint32)
+
+        with tempfile.TemporaryDirectory(prefix="core0_u32_compat_") as td:
+            ckpt_path = Path(td) / "trainer_state.pt"
+            orig_torch_save = torch.save
+
+            def _strict_no_uint32_save(obj, f, *args, **kwargs):
+                leaks = _find_uint32_paths(obj)
+                if leaks:
+                    raise RuntimeError(f"Simulated PyTorch 2.5.1 failure: raw uint32 at {leaks}")
+                return orig_torch_save(obj, f, *args, **kwargs)
+
+            with mock.patch("torch.save", side_effect=_strict_no_uint32_save):
+                save_atomic_checkpoint(ckpt_path, payload)
+
+            # Raw on-disk payload must contain zero raw torch.uint32 tensors
+            raw_disk = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            self.assertEqual(_find_uint32_paths(raw_disk), [])
+
+            # Reload via load_atomic_checkpoint must restore exact uint32 dtype & all 32-bit values
+            reloaded = load_atomic_checkpoint(ckpt_path, map_location="cpu")
+            self.assertEqual(reloaded["od"]["lut"].dtype, torch.uint32)
+            self.assertTrue(torch.equal(reloaded["od"]["lut"], high_bit_u32))
+            self.assertEqual(reloaded["nested_list"][0].dtype, torch.uint32)
+            self.assertTrue(torch.equal(reloaded["nested_list"][0], non_contig_u32))
+            self.assertEqual(reloaded["nested_list"][1][0].dtype, torch.uint32)
+            self.assertEqual(tuple(reloaded["nested_list"][1][0].shape), (0,))
+            self.assertEqual(reloaded["tier1_engram"]["state_dict"]["canon_lut"].dtype, torch.uint32)
+            self.assertTrue(
+                torch.equal(reloaded["tier1_engram"]["state_dict"]["canon_lut"], eng.canon_lut)
+            )
+
+            # Defensive restore even if caller passed raw_disk directly to _restore_engram_state
+            eng2 = MultiHeadEngramTable(ecfg)
+            _restore_engram_state(eng2, raw_disk["tier1_engram"], device=torch.device("cpu"))
+            self.assertEqual(eng2.canon_lut.dtype, torch.uint32)
+            self.assertTrue(torch.equal(eng2.canon_lut, eng.canon_lut))
+
+            # Backward compatibility: legacy checkpoint with raw torch.uint32 passes through untouched
+            legacy = {"canon_lut": high_bit_u32.clone()}
+            unpacked_legacy = unpack_uint32_from_load(legacy)
+            self.assertEqual(unpacked_legacy["canon_lut"].dtype, torch.uint32)
+            self.assertTrue(torch.equal(unpacked_legacy["canon_lut"], high_bit_u32))
+
+        # (7c) eod_attn_backend dispatch & Doc-A1/A2 invariance across dense/auto/flex (+ fused trunk!)
+        self.assertEqual(
+            resolve_eod_attn_backend("dense", device=torch.device("cuda"), seq_len=2048, head_dim=128),
+            "dense",
+        )
+        self.assertEqual(
+            resolve_eod_attn_backend("auto", device=torch.device("cpu"), seq_len=2048, head_dim=128),
+            "dense",
+        )
+        self.assertEqual(
+            resolve_eod_attn_backend(
+                "auto", device=torch.device("cuda"), seq_len=EOD_FLEX_MIN_SEQ_LEN - 1, head_dim=128
+            ),
+            "dense",
+        )
+        self.assertEqual(
+            resolve_eod_attn_backend("auto", device=torch.device("cuda"), seq_len=2048, head_dim=48),
+            "dense",
+        )
+        if is_flex_attention_available():
+            self.assertEqual(
+                resolve_eod_attn_backend(
+                    "auto", device=torch.device("cuda"), seq_len=EOD_FLEX_MIN_SEQ_LEN, head_dim=128
+                ),
+                "flex",
+            )
+            self.assertEqual(
+                resolve_eod_attn_backend("auto", device=torch.device("cuda"), seq_len=2048, head_dim=128),
+                "flex",
+            )
+        with self.assertRaises(ValueError):
+            resolve_eod_attn_backend("invalid_backend", device=torch.device("cpu"), seq_len=16)
+        with self.assertRaises(ValueError):
+            TrunkConfig(eod_attn_backend="invalid_backend")
+
+        torch.manual_seed(707)
+        vocab = 256
+        bos_id, eod_id = 249, 250
+        cfg = create_arm_f3_trunk_config("tiny_test", grad_ckpt=False)
+        cfg.vocab_size = vocab
+        cfg.eod_token_id = eod_id
+        cfg.eod_doc_masking = True
+        trunk = Core0LoopedTrunk(cfg).eval()
+        fused_trunk = FusedQKVGateUpAdapter.fuse_trunk(trunk, inplace=False).eval()
+
+        doc_a1 = torch.tensor([1, 2, 3, 4, 5, 6, 7], dtype=torch.int64)
+        doc_a2 = torch.tensor([99, 98, 97, 96, 95, 94, 93], dtype=torch.int64)
+        doc_b = torch.tensor([bos_id, 11, 22, 33, 44, 55, 66, 77], dtype=torch.int64)
+        seq_a = torch.cat([doc_a1, torch.tensor([eod_id]), doc_b]).unsqueeze(0)
+        seq_b = torch.cat([doc_a2, torch.tensor([eod_id]), doc_b]).unsqueeze(0)
+
+        with torch.no_grad():
+            ua_auto, _, diag_auto = trunk.forward_hidden(
+                seq_a, num_loops=2, eod_doc_masking=True, eod_attn_backend="auto", return_diagnostics=True
+            )
+            self.assertEqual(diag_auto["eod_attn_backend"], "dense")
+
+            la_dense = trunk.forward_logits(seq_a, num_loops=2, eod_doc_masking=True, eod_attn_backend="dense")
+            lb_dense = trunk.forward_logits(seq_b, num_loops=2, eod_doc_masking=True, eod_attn_backend="dense")
+            self.assertEqual(float((la_dense[:, 8:] - lb_dense[:, 8:]).abs().max().item()), 0.0)
+
+            if is_flex_attention_available():
+                doc_ids_a = build_eod_doc_ids(seq_a, eod_token_id=eod_id)
+                mask_obj, resolved_b = build_eod_attention_mask(
+                    doc_ids_a, backend="flex", head_dim=cfg.head_dim
+                )
+                self.assertEqual(resolved_b, "flex")
+                self.assertIsInstance(mask_obj, _EodFlexMask)
+                # Fast path must NOT eagerly materialize dense [B, 1, S, S] mask!
+                self.assertIsNone(mask_obj._dense_cache)
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    ua_flex, _, diag_flex = trunk.forward_hidden(
+                        seq_a, num_loops=2, eod_doc_masking=True, eod_attn_backend="flex", return_diagnostics=True
+                    )
+                    self.assertEqual(diag_flex["eod_attn_backend"], "flex")
+                    self.assertTrue(torch.allclose(ua_flex, ua_auto, atol=1e-5))
+
+                    for mdl_name, mdl in (("unfused", trunk), ("fused", fused_trunk)):
+                        la_flex = mdl.forward_logits(
+                            seq_a, num_loops=2, eod_doc_masking=True, eod_attn_backend="flex"
+                        )
+                        lb_flex = mdl.forward_logits(
+                            seq_b, num_loops=2, eod_doc_masking=True, eod_attn_backend="flex"
+                        )
+                        self.assertEqual(
+                            float((la_flex[:, 8:] - lb_flex[:, 8:]).abs().max().item()),
+                            0.0,
+                            f"Flex EOD cross-doc leak detected on {mdl_name} trunk!",
+                        )
+                        self.assertTrue(
+                            torch.allclose(la_flex, la_dense, atol=1e-4),
+                            f"Flex vs dense logit mismatch on {mdl_name} trunk!",
+                        )
+
+        # Verify graceful fallback + warning when flex backward is attempted on CPU (requires_grad=True)
+        if is_flex_attention_available():
+            trunk_train = Core0LoopedTrunk(cfg).train()
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                la_tr = trunk_train.forward_logits(
+                    seq_a, num_loops=2, eod_doc_masking=True, eod_attn_backend="flex"
+                )
+                loss_tr = la_tr[:, 8:].pow(2).mean()
+                loss_tr.backward()
+            self.assertTrue(torch.isfinite(loss_tr))
+            self.assertIsNotNone(trunk_train.embed_tokens.weight.grad)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

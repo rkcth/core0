@@ -16,6 +16,8 @@ Hardened against all dual-audit findings:
 
 from __future__ import annotations
 
+import inspect
+import warnings
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -72,6 +74,251 @@ def build_eod_causal_attn_mask(doc_ids: torch.Tensor) -> torch.Tensor:
     causal = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
     same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)  # [B, S, S]
     return (same_doc & causal.unsqueeze(0)).unsqueeze(1)  # [B, 1, S, S]
+
+
+EOD_FLEX_MIN_SEQ_LEN: int = 128
+EOD_ATTN_BACKENDS: Tuple[str, ...] = ("auto", "flex", "dense")
+
+_FLEX_FALLBACK_WARNED: bool = False
+_FLEX_RUNTIME_DISABLED: bool = False
+_COMPILED_FLEX_ATTN: Optional[Any] = None
+
+
+def _warn_flex_fallback_once(reason: str) -> None:
+    global _FLEX_FALLBACK_WARNED
+    if not _FLEX_FALLBACK_WARNED:
+        _FLEX_FALLBACK_WARNED = True
+        warnings.warn(
+            f"EOD FlexAttention unavailable/incompatible ({reason}); "
+            "falling back cleanly to dense boolean SDPA mask.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def is_flex_attention_available() -> bool:
+    """Return True iff PyTorch ``flex_attention`` + ``create_block_mask`` with ``enable_gqa`` exist."""
+    try:
+        from torch.nn.attention.flex_attention import (  # type: ignore[import-not-found]
+            BlockMask,
+            create_block_mask,
+            flex_attention,
+        )
+    except Exception:
+        return False
+    if BlockMask is None or create_block_mask is None or flex_attention is None:
+        return False
+    try:
+        sig = inspect.signature(flex_attention)
+        return "enable_gqa" in sig.parameters and "block_mask" in sig.parameters
+    except Exception:
+        return False
+
+
+def _is_power_of_two_head_dim(head_dim: Optional[int]) -> bool:
+    if head_dim is None:
+        return True
+    hd = int(head_dim)
+    return hd >= 16 and (hd & (hd - 1)) == 0
+
+
+def resolve_eod_attn_backend(
+    backend: str = "auto",
+    *,
+    device: torch.device,
+    seq_len: int,
+    head_dim: Optional[int] = None,
+) -> str:
+    """Resolve ``eod_attn_backend`` (``auto | flex | dense``) to ``'flex'`` or ``'dense'``.
+
+    - ``dense``: always returns ``'dense'``.
+    - ``auto``: selects ``'flex'`` on GPU (``device.type == 'cuda'``) when
+      ``seq_len >= EOD_FLEX_MIN_SEQ_LEN``, ``flex_attention`` is available,
+      ``head_dim`` is a supported power of 2 (>= 16), and no fatal runtime
+      fallback has occurred; otherwise returns ``'dense'``.
+    - ``flex``: selects ``'flex'`` when ``flex_attention`` is available; if
+      unavailable, warns once and falls back cleanly to ``'dense'``.
+    """
+    mode = str(backend)
+    if mode not in EOD_ATTN_BACKENDS:
+        raise ValueError(
+            f"eod_attn_backend must be one of {EOD_ATTN_BACKENDS}, got {backend!r}"
+        )
+    if mode == "dense":
+        return "dense"
+    if mode == "auto":
+        if (
+            device.type == "cuda"
+            and int(seq_len) >= EOD_FLEX_MIN_SEQ_LEN
+            and not _FLEX_RUNTIME_DISABLED
+            and _is_power_of_two_head_dim(head_dim)
+            and is_flex_attention_available()
+        ):
+            return "flex"
+        return "dense"
+    # Explicit mode == "flex"
+    if not is_flex_attention_available():
+        _warn_flex_fallback_once("torch.nn.attention.flex_attention is not available")
+        return "dense"
+    if not _is_power_of_two_head_dim(head_dim):
+        _warn_flex_fallback_once(f"head_dim={head_dim} is not a power of 2 >= 16")
+        return "dense"
+    return "flex"
+
+
+class _EodFlexMask:
+    """Lightweight container holding an O(S) sparse FlexAttention ``BlockMask``.
+
+    Avoids materializing a dense ``[B, 1, S, S]`` boolean tensor on the fast path;
+    only materializes lazily via ``to_dense()`` if a runtime fallback is triggered.
+    """
+
+    __slots__ = ("block_mask", "doc_ids", "_dense_cache")
+
+    def __init__(self, block_mask: Any, doc_ids: torch.Tensor) -> None:
+        self.block_mask = block_mask
+        self.doc_ids = doc_ids
+        self._dense_cache: Optional[torch.Tensor] = None
+
+    def to_dense(self) -> torch.Tensor:
+        if self._dense_cache is None:
+            self._dense_cache = build_eod_causal_attn_mask(self.doc_ids)
+        return self._dense_cache
+
+
+def build_eod_flex_block_mask(doc_ids: torch.Tensor) -> Any:
+    """Build an O(S) sparse FlexAttention ``BlockMask`` for causal EOD document isolation.
+
+    True iff ``doc_ids[b, q_idx] == doc_ids[b, kv_idx]`` AND ``q_idx >= kv_idx``.
+    Never materializes a dense ``[B, H, S, S]`` attention mask.
+    """
+    if doc_ids.ndim != 2:
+        raise ValueError(f"Expected 2D doc_ids [B, S], got {tuple(doc_ids.shape)}")
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    bsz, seq_len = doc_ids.shape
+    doc_ids_contig = doc_ids.contiguous()
+
+    def _eod_causal_mask_mod(b, h, q_idx, kv_idx):
+        return (doc_ids_contig[b, q_idx] == doc_ids_contig[b, kv_idx]) & (q_idx >= kv_idx)
+
+    return create_block_mask(
+        _eod_causal_mask_mod,
+        B=bsz,
+        H=None,
+        Q_LEN=seq_len,
+        KV_LEN=seq_len,
+        device=doc_ids_contig.device,
+        _compile=False,
+    )
+
+
+def build_eod_attention_mask(
+    doc_ids: torch.Tensor,
+    *,
+    backend: str = "auto",
+    head_dim: Optional[int] = None,
+) -> Tuple[Any, str]:
+    """Build either an O(S) FlexAttention ``_EodFlexMask`` or dense ``[B, 1, S, S]`` mask.
+
+    Returns ``(attn_mask_obj, resolved_backend)`` where ``resolved_backend`` is
+    ``'flex'`` or ``'dense'``. Any FlexAttention construction error falls back
+    gracefully to dense boolean masking with a clear one-time warning.
+    """
+    resolved = resolve_eod_attn_backend(
+        backend,
+        device=doc_ids.device,
+        seq_len=int(doc_ids.shape[1]),
+        head_dim=head_dim,
+    )
+    if resolved == "flex":
+        try:
+            block_mask = build_eod_flex_block_mask(doc_ids)
+            return _EodFlexMask(block_mask=block_mask, doc_ids=doc_ids), "flex"
+        except Exception as exc:
+            _warn_flex_fallback_once(f"create_block_mask failed: {type(exc).__name__}: {exc}")
+    return build_eod_causal_attn_mask(doc_ids), "dense"
+
+
+def _is_flex_block_mask_obj(attn_mask: Any) -> bool:
+    if isinstance(attn_mask, _EodFlexMask):
+        return True
+    try:
+        from torch.nn.attention.flex_attention import BlockMask
+
+        return isinstance(attn_mask, BlockMask)
+    except Exception:
+        return False
+
+
+def _get_flex_attention_callable(device: torch.device) -> Any:
+    """Return compiled ``flex_attention`` on GPU eager calls, or direct ``flex_attention`` inside compile/CPU."""
+    global _COMPILED_FLEX_ATTN
+    from torch.nn.attention.flex_attention import flex_attention
+
+    # Inside an outer torch.compile region or on CPU (e.g. unit tests), call directly.
+    is_compiling = bool(getattr(torch.compiler, "is_compiling", lambda: False)())
+    if is_compiling or device.type != "cuda":
+        return flex_attention
+    if _COMPILED_FLEX_ATTN is None:
+        _COMPILED_FLEX_ATTN = torch.compile(flex_attention)
+    return _COMPILED_FLEX_ATTN
+
+
+def _gqa_attention_dispatch(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    attn_mask: Optional[Any],
+    enable_gqa: bool,
+) -> torch.Tensor:
+    """Dispatch GQA attention to causal SDPA, O(S) FlexAttention BlockMask, or dense masked SDPA."""
+    k_cast = k.to(q.dtype)
+    v_cast = v.to(q.dtype)
+    if attn_mask is None:
+        return F.scaled_dot_product_attention(
+            q,
+            k_cast,
+            v_cast,
+            is_causal=True,
+            enable_gqa=enable_gqa,
+        )
+    if _is_flex_block_mask_obj(attn_mask):
+        block_mask = attn_mask.block_mask if isinstance(attn_mask, _EodFlexMask) else attn_mask
+        try:
+            flex_fn = _get_flex_attention_callable(q.device)
+            return flex_fn(
+                q,
+                k_cast,
+                v_cast,
+                block_mask=block_mask,
+                enable_gqa=enable_gqa,
+            )
+        except Exception as exc:
+            global _FLEX_RUNTIME_DISABLED
+            if q.device.type == "cuda":
+                _FLEX_RUNTIME_DISABLED = True
+            _warn_flex_fallback_once(f"flex_attention execution failed: {type(exc).__name__}: {exc}")
+            if isinstance(attn_mask, _EodFlexMask):
+                dense_mask = attn_mask.to_dense()
+                return F.scaled_dot_product_attention(
+                    q,
+                    k_cast,
+                    v_cast,
+                    attn_mask=dense_mask,
+                    is_causal=False,
+                    enable_gqa=enable_gqa,
+                )
+            raise
+    return F.scaled_dot_product_attention(
+        q,
+        k_cast,
+        v_cast,
+        attn_mask=attn_mask,
+        is_causal=False,
+        enable_gqa=enable_gqa,
+    )
 
 
 def _committed_kv_gqa_attention(
@@ -354,24 +601,14 @@ class GroupedQueryAttention(nn.Module):
             k = _apply_rope(self.k_norm(k), cos.to(k.dtype), sin.to(k.dtype))
 
         kv_out = (k, v)
-        # Native GQA avoids 4x repeat_interleave KV materialization!
-        if attn_mask is not None:
-            attn = F.scaled_dot_product_attention(
-                q,
-                k.to(q.dtype),
-                v.to(q.dtype),
-                attn_mask=attn_mask,
-                is_causal=False,
-                enable_gqa=(self.num_groups > 1),
-            )
-        else:
-            attn = F.scaled_dot_product_attention(
-                q,
-                k.to(q.dtype),
-                v.to(q.dtype),
-                is_causal=True,
-                enable_gqa=(self.num_groups > 1),
-            )
+        # Native GQA avoids 4x repeat_interleave KV materialization; uses O(S) FlexAttention BlockMask when active!
+        attn = _gqa_attention_dispatch(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            enable_gqa=(self.num_groups > 1),
+        )
         attn = attn.transpose(1, 2).contiguous().view(bsz, seq_len, self.num_heads * self.head_dim)
         return self.w_o(attn), kv_out
 
@@ -488,6 +725,7 @@ class TrunkConfig:
     truncated_bptt_k: int = 0
     use_lifecycle_taps: bool = False
     eod_doc_masking: bool = False
+    eod_attn_backend: str = "auto"  # "auto" | "flex" | "dense"
     eod_token_id: int = TOK_EOS
     lat_slot_token_id: int = TOK_LAT_SLOT
     engram_dropout: float = 0.0
@@ -505,6 +743,10 @@ class TrunkConfig:
         if self.loop_inject_anchor_mode not in ("e0", "h_prelude", "off"):
             raise ValueError(
                 f"loop_inject_anchor_mode must be 'e0', 'h_prelude', or 'off', got {self.loop_inject_anchor_mode!r}"
+            )
+        if self.eod_attn_backend not in EOD_ATTN_BACKENDS:
+            raise ValueError(
+                f"eod_attn_backend must be one of {EOD_ATTN_BACKENDS}, got {self.eod_attn_backend!r}"
             )
         if self.post_loop_rms_clamp < 0.0:
             raise ValueError(f"post_loop_rms_clamp must be >= 0, got {self.post_loop_rms_clamp}")
@@ -869,6 +1111,7 @@ class Core0LoopedTrunk(nn.Module):
         truncated_bptt_k: Optional[int] = None,
         use_lifecycle_taps: Optional[bool] = None,
         eod_doc_masking: Optional[bool] = None,
+        eod_attn_backend: Optional[str] = None,
         engram_dropout_p: Optional[float] = None,
         bus_mixer: Optional[Any] = None,
         return_diagnostics: bool = False,
@@ -891,6 +1134,9 @@ class Core0LoopedTrunk(nn.Module):
         eod_mask_on = (
             self.config.eod_doc_masking if eod_doc_masking is None else bool(eod_doc_masking)
         )
+        eod_backend_req = (
+            self.config.eod_attn_backend if eod_attn_backend is None else str(eod_attn_backend)
+        )
         drop_p = (
             (self.config.engram_dropout if self.training else 0.0)
             if engram_dropout_p is None
@@ -902,10 +1148,15 @@ class Core0LoopedTrunk(nn.Module):
         cos, sin = self.rope(seq_len, device=x.device, dtype=x.dtype)
 
         doc_ids: Optional[torch.Tensor] = None
-        attn_mask: Optional[torch.Tensor] = None
+        attn_mask: Optional[Any] = None
+        resolved_eod_backend: Optional[str] = None
         if eod_mask_on:
             doc_ids = build_eod_doc_ids(token_ids, eod_token_id=self.config.eod_token_id)
-            attn_mask = build_eod_causal_attn_mask(doc_ids)
+            attn_mask, resolved_eod_backend = build_eod_attention_mask(
+                doc_ids,
+                backend=eod_backend_req,
+                head_dim=self.config.head_dim,
+            )
 
         if e_tier1 is not None and self.config.tier1_engram_layer == 0:
             e_in = e_tier1 if torch.is_autocast_enabled() else e_tier1.to(self.tier1_engram_proj.weight.dtype)
@@ -1192,6 +1443,7 @@ class Core0LoopedTrunk(nn.Module):
                 ),
                 "tap_rms": tap_rms or {},
                 "engram_dropped_frac": round(engram_dropped_frac, 6),
+                "eod_attn_backend": resolved_eod_backend,
             }
             return u_out, h0, diag
         return u_out, h0
@@ -1469,6 +1721,7 @@ class Core0LoopedTrunk(nn.Module):
         truncated_bptt_k: Optional[int] = None,
         use_lifecycle_taps: Optional[bool] = None,
         eod_doc_masking: Optional[bool] = None,
+        eod_attn_backend: Optional[str] = None,
         engram_dropout_p: Optional[float] = None,
         bus_mixer: Optional[Any] = None,
     ) -> torch.Tensor:
@@ -1483,6 +1736,7 @@ class Core0LoopedTrunk(nn.Module):
             truncated_bptt_k=truncated_bptt_k,
             use_lifecycle_taps=use_lifecycle_taps,
             eod_doc_masking=eod_doc_masking,
+            eod_attn_backend=eod_attn_backend,
             engram_dropout_p=engram_dropout_p,
             bus_mixer=bus_mixer,
         )

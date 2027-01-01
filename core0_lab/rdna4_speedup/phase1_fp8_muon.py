@@ -59,6 +59,7 @@ from core0_lab.pack_forge.trunk_backbone import (
     SwiGLUMLP,
     TransformerBlock,
     _apply_rope,
+    _gqa_attention_dispatch,
 )
 from core0_lab.rdna4_speedup.phase0_lossless import (
     FusedGroupedQueryAttention,
@@ -408,23 +409,13 @@ class OCPFP8FusedGroupedQueryAttention(FusedGroupedQueryAttention):
             k = _apply_rope(k, cos.to(k.dtype), sin.to(k.dtype))
 
         kv_out = (k, v)
-        if attn_mask is not None:
-            attn = F.scaled_dot_product_attention(
-                q,
-                k.to(q.dtype),
-                v.to(q.dtype),
-                attn_mask=attn_mask,
-                is_causal=False,
-                enable_gqa=(self.num_groups > 1),
-            )
-        else:
-            attn = F.scaled_dot_product_attention(
-                q,
-                k.to(q.dtype),
-                v.to(q.dtype),
-                is_causal=True,
-                enable_gqa=(self.num_groups > 1),
-            )
+        attn = _gqa_attention_dispatch(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            enable_gqa=(self.num_groups > 1),
+        )
         attn = attn.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_dim)
         return self.w_o(attn), kv_out
 

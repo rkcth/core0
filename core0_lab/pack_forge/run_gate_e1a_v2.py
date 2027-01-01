@@ -603,8 +603,10 @@ def build_offline_cross_doc_df3_bloom(
 
 
 def _atomic_save_resume(resume_path: Path, payload: Dict[str, object]) -> None:
+    from core0_lab.tandem_wsd.wsd_trainer import pack_uint32_for_save
+
     tmp_path = resume_path.with_suffix(".pt.tmp")
-    torch.save(payload, tmp_path)
+    torch.save(pack_uint32_for_save(payload), tmp_path)
     os.replace(tmp_path, resume_path)
 
 
@@ -735,8 +737,10 @@ def run_v2_arm(
     step1_engram_nonzero_verified = False
 
     if resume_path.is_file():
+        from core0_lab.tandem_wsd.wsd_trainer import unpack_uint32_from_load
+
         print(f"[{arm_name}] Resuming cleanly from atomic checkpoint {resume_path} ...", flush=True)
-        ck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        ck = unpack_uint32_from_load(torch.load(resume_path, map_location="cpu", weights_only=False))
         trunk.load_state_dict(ck["trunk_state_dict"])
         optimizer.load_state_dict(ck["optimizer_state_dict"])
         engram.load_state_dict(ck["engram_state_dict"])

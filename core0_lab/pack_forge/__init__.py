@@ -42,8 +42,16 @@ from .rezero_moe_sidecar import (
 )
 from .trunk_backbone import (
     Core0LoopedTrunk,
+    EOD_ATTN_BACKENDS,
+    EOD_FLEX_MIN_SEQ_LEN,
     TrunkConfig,
+    build_eod_attention_mask,
+    build_eod_causal_attn_mask,
+    build_eod_doc_ids,
+    build_eod_flex_block_mask,
     chunked_factorized_ce_loss,
+    is_flex_attention_available,
+    resolve_eod_attn_backend,
 )
 
 __all__ = [
@@ -51,6 +59,8 @@ __all__ = [
     "Core0BusABI",
     "Core0LoopedTrunk",
     "DualHookMoESidecar",
+    "EOD_ATTN_BACKENDS",
+    "EOD_FLEX_MIN_SEQ_LEN",
     "EngramConfig",
     "Layer0CastPackRouter",
     "MultiHeadEngramTable",
@@ -59,6 +69,10 @@ __all__ = [
     "SidecarConfig",
     "TrunkConfig",
     "build_code_safe_lut",
+    "build_eod_attention_mask",
+    "build_eod_causal_attn_mask",
+    "build_eod_doc_ids",
+    "build_eod_flex_block_mask",
     "canonicalize_token_ids",
     "chunked_factorized_ce_loss",
     "damped_rms_norm",
@@ -67,8 +81,10 @@ __all__ = [
     "deterministic_segment_reduce",
     "hash_ngram_keys",
     "hash_to_buckets",
+    "is_flex_attention_available",
     "mix_pack_deltas",
     "quantize_int4_packed",
     "quantize_symmetric_int4_ste",
+    "resolve_eod_attn_backend",
     "sync_sparse_grads_multi_rank",
 ]

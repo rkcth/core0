@@ -42,9 +42,11 @@ from .wsd_trainer import (
     compute_control_token_kl_anchor,
     decoupled_clip_grad_norms,
     load_atomic_checkpoint,
+    pack_uint32_for_save,
     rescale_adam_betas_for_batch_scale,
     save_atomic_checkpoint,
     step_sidecar_adamw_skip_idle_experts,
+    unpack_uint32_from_load,
 )
 
 __all__ = [
@@ -79,9 +81,11 @@ __all__ = [
     "forward_trunk_with_cast_bus",
     "input_bus_backward_ramp",
     "load_atomic_checkpoint",
+    "pack_uint32_for_save",
     "rescale_adam_betas_for_batch_scale",
     "sample_ephemeral_profile_mask",
     "sample_turn_coherent_jitter",
     "save_atomic_checkpoint",
     "step_sidecar_adamw_skip_idle_experts",
+    "unpack_uint32_from_load",
 ]

@@ -33,6 +33,7 @@ import os
 import random
 import signal
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -1014,7 +1015,8 @@ def _snapshot_engram_state(engram: MultiHeadEngramTable) -> Dict[str, Any]:
 def _restore_engram_state(
     engram: MultiHeadEngramTable, state: Dict[str, Any], device: torch.device
 ) -> None:
-    engram.load_state_dict({k: v.to(device) for k, v in state["state_dict"].items()})
+    raw_sd = unpack_uint32_from_load(state["state_dict"])
+    engram.load_state_dict({k: v.to(device) for k, v in raw_sd.items()})
     # Carbon P1-3 fix: refresh non-persistent canon_lut_i64 from restored persistent canon_lut!
     engram.canon_lut_i64.copy_(engram.canon_lut.to(device=device, dtype=torch.int64))
     engram._ng_weight_i8.copy_(state["ng_weight_i8"].to(device))
@@ -1112,13 +1114,80 @@ def _broadcast_module_state_ddp(
         _broadcast_tensor_safe(b.data, src=0, process_group=process_group)
 
 
+_UINT32_TENSOR_TAG = "__uint32_tensor__"
+
+
+def pack_uint32_for_save(obj: Any) -> Any:
+    """Recursively encode ``torch.uint32`` tensors as tagged ``torch.int32`` bit-views.
+
+    PyTorch 2.5.x ``torch.save`` cannot serialize raw ``torch.uint32`` storages.
+    Reinterpreting via ``.contiguous().view(torch.int32)`` is bit-exact across all
+    32-bit unsigned values (including values >= 2^31), zero-copy for all non-uint32
+    tensors, and never mutates the caller's payload in place.
+    """
+    if isinstance(obj, torch.Tensor):
+        if obj.dtype == torch.uint32:
+            return {
+                _UINT32_TENSOR_TAG: True,
+                "int32_data": obj.detach().contiguous().view(torch.int32),
+            }
+        return obj
+    if isinstance(obj, OrderedDict):
+        out_od: OrderedDict[Any, Any] = OrderedDict(
+            (k, pack_uint32_for_save(v)) for k, v in obj.items()
+        )
+        if hasattr(obj, "_metadata"):
+            out_od._metadata = getattr(obj, "_metadata")  # type: ignore[attr-defined]
+        return out_od
+    if isinstance(obj, dict):
+        return {k: pack_uint32_for_save(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [pack_uint32_for_save(v) for v in obj]
+    if isinstance(obj, tuple):
+        if hasattr(obj, "_fields"):
+            return type(obj)(*(pack_uint32_for_save(v) for v in obj))
+        return tuple(pack_uint32_for_save(v) for v in obj)
+    return obj
+
+
+def unpack_uint32_from_load(obj: Any) -> Any:
+    """Recursively restore tagged ``__uint32_tensor__`` int32 bit-views back to ``torch.uint32``.
+
+    100% backward-compatible with legacy checkpoints that already contain raw
+    ``torch.uint32`` tensors (passes raw tensors through untouched).
+    """
+    if isinstance(obj, dict):
+        if obj.get(_UINT32_TENSOR_TAG) is True and "int32_data" in obj and isinstance(obj["int32_data"], torch.Tensor):
+            return obj["int32_data"].contiguous().view(torch.uint32)
+        if isinstance(obj, OrderedDict):
+            out_od: OrderedDict[Any, Any] = OrderedDict(
+                (k, unpack_uint32_from_load(v)) for k, v in obj.items()
+            )
+            if hasattr(obj, "_metadata"):
+                out_od._metadata = getattr(obj, "_metadata")  # type: ignore[attr-defined]
+            return out_od
+        return {k: unpack_uint32_from_load(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [unpack_uint32_from_load(v) for v in obj]
+    if isinstance(obj, tuple):
+        if hasattr(obj, "_fields"):
+            return type(obj)(*(unpack_uint32_from_load(v) for v in obj))
+        return tuple(unpack_uint32_from_load(v) for v in obj)
+    return obj
+
+
 def save_atomic_checkpoint(path: Path | str, payload: Dict[str, Any]) -> Path:
-    """Write checkpoint atomically via unique ``.tmp.<pid>`` + ``fsync`` + ``os.replace`` + dir ``fsync``."""
+    """Write checkpoint atomically via unique ``.tmp.<pid>`` + ``fsync`` + ``os.replace`` + dir ``fsync``.
+
+    Automatically packs any ``torch.uint32`` tensors via ``pack_uint32_for_save`` so
+    checkpoints never emit raw ``torch.uint32`` storages (100% PyTorch 2.5.1 compatible).
+    """
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f"{dest.name}.tmp.{os.getpid()}")
+    safe_payload = pack_uint32_for_save(payload)
     with open(tmp, "wb") as f:
-        torch.save(payload, f)
+        torch.save(safe_payload, f)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, dest)
@@ -1132,7 +1201,8 @@ def save_atomic_checkpoint(path: Path | str, payload: Dict[str, Any]) -> Path:
 
 
 def load_atomic_checkpoint(path: Path | str, map_location: str = "cpu") -> Dict[str, Any]:
-    return torch.load(Path(path), map_location=map_location, weights_only=False)
+    raw = torch.load(Path(path), map_location=map_location, weights_only=False)
+    return unpack_uint32_from_load(raw)
 
 
 # ---------------------------------------------------------------------------

@@ -69,7 +69,12 @@ from core0_lab.rdna4_speedup.phase0_lossless import (
 )
 from core0_lab.rdna4_speedup.phase1_fp8_muon import orthogonalize_batch_2d
 from core0_lab.tandem_wsd.bus_v31 import create_arm_f3_trunk_config
-from core0_lab.tandem_wsd.wsd_trainer import _restore_engram_state, load_atomic_checkpoint, save_atomic_checkpoint
+from core0_lab.tandem_wsd.wsd_trainer import (
+    _restore_engram_state,
+    load_atomic_checkpoint,
+    save_atomic_checkpoint,
+    unpack_uint32_from_load,
+)
 
 from core0_lab.sidecar_forge.sidecar_arch import (
     Core0SidecarModule,
@@ -1218,7 +1223,8 @@ def _restore_tier2_state(tier2: Optional[Tier2CartridgeEngram], state: Optional[
         return
     dev = tier2.uni_w_i8.device
     if "canon_lut" in state:
-        tier2.canon_lut.copy_(state["canon_lut"].to(device=dev, dtype=torch.uint32))
+        canon_lut = unpack_uint32_from_load(state["canon_lut"])
+        tier2.canon_lut.copy_(canon_lut.to(device=dev, dtype=torch.uint32))
         tier2.canon_lut_i64.copy_(tier2.canon_lut.to(torch.int64))
     for k in (
         "uni_w_i8",

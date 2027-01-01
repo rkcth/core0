@@ -1717,6 +1717,76 @@ def test_sidecar_stream_eos_bos_target_mask() -> None:
     print("  SidecarTokenStream cross-document EOS -> BOS -100 masking & zero-grad boundary check: PASS")
 
 
+def test_uint32_py25_safe_sidecar_checkpoint() -> None:
+    _banner("6F. Verifying PyTorch 2.5.1 uint32-safe sidecar Tier-2 Engram checkpoint serialization...")
+    from unittest import mock
+    from core0_lab.sidecar_forge.train_sidecar_pack import _restore_tier2_state, _snapshot_tier2_state
+    from core0_lab.tandem_wsd.wsd_trainer import load_atomic_checkpoint, save_atomic_checkpoint
+
+    def _has_uint32(obj) -> bool:
+        if isinstance(obj, torch.Tensor):
+            return obj.dtype == torch.uint32
+        if isinstance(obj, dict):
+            return any(_has_uint32(v) for v in obj.values())
+        if isinstance(obj, (list, tuple)):
+            return any(_has_uint32(v) for v in obj)
+        return False
+
+    cfg = get_sidecar_preset("tiny_cpu_test")
+    tier2 = Tier2CartridgeEngram(
+        hidden_size=cfg.abi.hidden_size,
+        vocab_size=cfg.abi.vocab_size,
+        num_heads=2,
+        head_dim=16,
+        rows_per_head=32,
+        use_bloom=True,
+        bloom_counters=64,
+    )
+    # Inject high-bit uint32 sentinel (>= 2**31) to prove bit-exact int32 bit-view round-trip!
+    lut_src = torch.arange(cfg.abi.vocab_size, dtype=torch.int64)
+    lut_src[-1] = (1 << 32) - 1
+    lut_src[-2] = 1 << 31
+    tier2.canon_lut.copy_(lut_src.to(torch.uint32))
+    snap = _snapshot_tier2_state(tier2)
+    assert snap is not None and snap["canon_lut"].dtype == torch.uint32
+
+    with tempfile.TemporaryDirectory(prefix="sidecar_u32_py25_") as tmp:
+        ckpt_path = Path(tmp) / "trainer_state.pt"
+        orig_save = torch.save
+
+        def _forbid_uint32_save(obj, f, *args, **kwargs):
+            if _has_uint32(obj):
+                raise RuntimeError("Simulated PyTorch 2.5.1 failure: raw torch.uint32 passed to torch.save!")
+            return orig_save(obj, f, *args, **kwargs)
+
+        with mock.patch("torch.save", side_effect=_forbid_uint32_save):
+            save_atomic_checkpoint(ckpt_path, {"tier2_engram_state": snap})
+
+        raw_disk = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        assert not _has_uint32(raw_disk), "On-disk sidecar checkpoint must not contain raw torch.uint32!"
+
+        loaded = load_atomic_checkpoint(ckpt_path, map_location="cpu")
+        assert loaded["tier2_engram_state"]["canon_lut"].dtype == torch.uint32
+        assert torch.equal(loaded["tier2_engram_state"]["canon_lut"], tier2.canon_lut)
+
+        # Verify _restore_tier2_state works cleanly on BOTH unpacked and raw-loaded dicts
+        for cand in (loaded["tier2_engram_state"], raw_disk["tier2_engram_state"]):
+            t2_copy = Tier2CartridgeEngram(
+                hidden_size=cfg.abi.hidden_size,
+                vocab_size=cfg.abi.vocab_size,
+                num_heads=2,
+                head_dim=16,
+                rows_per_head=32,
+                use_bloom=True,
+                bloom_counters=64,
+            )
+            _restore_tier2_state(t2_copy, cand)
+            assert t2_copy.canon_lut.dtype == torch.uint32
+            assert torch.equal(t2_copy.canon_lut, tier2.canon_lut)
+
+    print("  PyTorch 2.5.1 uint32-safe sidecar Tier-2 Engram checkpoint serialization: PASS")
+
+
 # ---------------------------------------------------------------------------
 # 7. 4-Rank CPU Gloo Multi-Rank Test (Exact 4x RTX 3090 Topology!)
 # ---------------------------------------------------------------------------
@@ -1826,6 +1896,7 @@ def main() -> int:
     test_stop_at_step_horizon_and_resume()
     test_require_tier1_engram_and_shard_dir_guard()
     test_sidecar_stream_eos_bos_target_mask()
+    test_uint32_py25_safe_sidecar_checkpoint()
     print("\nALL SINGLE-RANK CPU SIDECAR FORGE TESTS PASSED!", flush=True)
     return 0
 
