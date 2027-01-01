@@ -320,11 +320,41 @@ class SidecarTokenStream:
         self.allow_synthetic = bool(allow_synthetic)
 
         self.shard_files: List[Path] = []
+        self.effective_shard_dir: Optional[Path] = None
+        self.val_exclusion_warning: Optional[str] = None
         if shard_dir is not None and Path(shard_dir).is_dir():
-            files = sorted(
-                p for p in Path(shard_dir).rglob("*")
-                if p.is_file() and p.suffix in (".u16", ".bin") and "offsets" not in p.name
-            )
+            root = Path(shard_dir)
+            scan_dir = root
+            train_sub = root / "train"
+            val_sub = root / "val"
+            if train_sub.is_dir() and val_sub.is_dir():
+                train_files = sorted(
+                    p for p in train_sub.rglob("*")
+                    if p.is_file() and p.suffix in (".u16", ".bin") and "offsets" not in p.name
+                )
+                if train_files:
+                    scan_dir = train_sub
+                    msg = (
+                        f"[sidecar_forge] WARNING: stream={self.name!r} shard_dir={root} contains both "
+                        f"train/ and val/ subdirectories; restricting recursive shard discovery strictly "
+                        f"to {train_sub} so held-out val/ shards are never mixed into training "
+                        f"(pass {train_sub} directly to silence this warning)."
+                    )
+                    self.val_exclusion_warning = msg
+                    if self.rank == 0:
+                        print(msg, file=sys.stderr, flush=True)
+                    files = train_files
+                else:
+                    files = sorted(
+                        p for p in root.rglob("*")
+                        if p.is_file() and p.suffix in (".u16", ".bin") and "offsets" not in p.name
+                    )
+            else:
+                files = sorted(
+                    p for p in root.rglob("*")
+                    if p.is_file() and p.suffix in (".u16", ".bin") and "offsets" not in p.name
+                )
+            self.effective_shard_dir = scan_dir
             self.shard_files = files
         if not self.shard_files and not self.allow_synthetic:
             raise FileNotFoundError(
@@ -507,24 +537,36 @@ def load_frozen_trunk_and_sharded_tier1(
             raw_sd = FusedQKVGateUpAdapter.unfuse_state_dict(raw_sd, config=tcfg)
         trunk.load_state_dict(raw_sd)
 
+        tier1_restored = False
+        tier1_rows_val = 0
         if ck.get("tier1_engram") is not None:
             e_cfg = m3_meta.get("tier1_engram_config") or meta_json.get("tier1_engram_config") or {}
             bloom_specs = (m3_meta.get("bloom_info") or meta_json.get("bloom_info") or {}).get("bloom_specs")
+            t1_state = ck["tier1_engram"]
+            inferred_rows = (
+                int(t1_state["ng_weight_i8"].shape[1])
+                if isinstance(t1_state, dict) and "ng_weight_i8" in t1_state
+                else 524_288
+            )
+            tier1_rows_val = int(e_cfg.get("rows_per_head", inferred_rows))
             tier1_full, _ = build_arm_f3_tier1_engram_from_bloom(
                 vocab_size=int(e_cfg.get("vocab_size", tcfg.vocab_size)),
-                rows_per_head=int(e_cfg.get("rows_per_head", 524_288)),
+                rows_per_head=tier1_rows_val,
                 canon_lut=None,
                 bloom_bin_path=None,
                 bloom_specs=bloom_specs,
                 damped_rms_c=float(e_cfg.get("damped_rms_c", 1.0)),
             )
-            _restore_engram_state(tier1_full, ck["tier1_engram"], torch.device("cpu"))
+            _restore_engram_state(tier1_full, t1_state, torch.device("cpu"))
+            tier1_restored = True
 
         info = {
             "source": str(state_path),
             "trunk_step": int(ck.get("global_step", meta_json.get("step", 0))),
             "trunk_tokens": int(ck.get("total_tokens", meta_json.get("total_tokens", 0))),
             "world_size": world_size,
+            "tier1_restored_from_ckpt": tier1_restored,
+            "tier1_rows_per_head": tier1_rows_val,
         }
         del ck
         gc.collect()
@@ -547,6 +589,7 @@ def load_frozen_trunk_and_sharded_tier1(
             bloom_bin_path=None,
             fallback_bloom_counters=max(1024, rows_t1 * 8),
         )
+        info["tier1_restored_from_ckpt"] = False
         info["tier1_rows_per_head"] = rows_t1
 
     if fuse_trunk:
@@ -584,6 +627,209 @@ def load_frozen_trunk_and_sharded_tier1(
             info["tier1_sharding"] = "replicated_frozen"
 
     return trunk, tier1_out, info
+
+
+def _chunked_int8_table_stats(
+    weight_i8: torch.Tensor,
+    row_scale: torch.Tensor,
+    *,
+    chunk_rows: int = 262_144,
+) -> Tuple[float, int]:
+    """Compute exact dequantized squared Frobenius norm & non-zero row count in bounded VRAM."""
+    flat_w = weight_i8.reshape(-1, weight_i8.shape[-1])
+    flat_s = row_scale.reshape(-1)
+    n_rows = int(flat_w.shape[0])
+    sq_norm = 0.0
+    nz_rows = 0
+    for start in range(0, n_rows, chunk_rows):
+        end = min(start + chunk_rows, n_rows)
+        w_blk = flat_w[start:end]
+        s_blk = flat_s[start:end].float()
+        nz_mask = (w_blk != 0).any(dim=-1)
+        nz_rows += int(nz_mask.sum().item())
+        if bool(nz_mask.any()):
+            w_sq = w_blk.float().pow(2).sum(dim=-1)
+            sq_norm += float((w_sq * s_blk.pow(2)).sum().item())
+    return sq_norm, nz_rows
+
+
+@torch.no_grad()
+def verify_tier1_engram_restored_and_active(
+    trunk: Core0LoopedTrunk,
+    tier1_engram: Optional[Union[MultiHeadEngramTable, HeadParallelArmF3Engram]],
+    *,
+    trunk_info: Dict[str, Any],
+    device: torch.device,
+    hw: HardwareBackend,
+    rank: int,
+    world_size: int,
+    require_tier1_engram: bool,
+) -> Dict[str, Any]:
+    """Verify S3-1B Tier-1 Engram weights are restored (non-zero norm / valid rows) and active on forward pass.
+
+    Logs exact ``engram_rows_per_head``, ``table_norm``, and ``active`` status on rank 0,
+    and raises a loud ``RuntimeError`` when ``require_tier1_engram=True`` and Tier-1 Engram
+    is missing, zeroed, or inactive on the trunk forward pass.
+    """
+    restored_from_ckpt = bool(trunk_info.get("tier1_restored_from_ckpt", False))
+    from_ckpt = str(trunk_info.get("source", "")) != "synthetic_smoke"
+
+    if tier1_engram is None:
+        tel = {
+            "engram_rows_per_head": 0,
+            "table_norm": 0.0,
+            "unigram_norm": 0.0,
+            "ngram_norm": 0.0,
+            "nonzero_rows": 0,
+            "e_t1_norm": 0.0,
+            "forward_delta_norm": 0.0,
+            "tier1_engram_layer": int(trunk.config.tier1_engram_layer),
+            "restored_from_ckpt": restored_from_ckpt,
+            "active": False,
+        }
+        if rank == 0:
+            print(
+                f"[sidecar_forge] Tier-1 Engram check: engram_rows_per_head=0 "
+                f"table_norm=0.0000 active=False (missing)",
+                flush=True,
+            )
+        if require_tier1_engram:
+            raise RuntimeError(
+                "Tier-1 S3-1B Engram check FAILED (--require-tier1-engram): tier1_engram is None "
+                f"(source={trunk_info.get('source')!r}, restored_from_ckpt={restored_from_ckpt}). "
+                "Ensure the trunk checkpoint includes 'tier1_engram' weights, or pass "
+                "--allow-missing-tier1-engram explicitly if training without Tier-1 Engram."
+            )
+        return tel
+
+    engram_rows_per_head = int(tier1_engram.config.rows_per_head)
+    uni_sq, uni_nz = (
+        _chunked_int8_table_stats(tier1_engram.unigram.weight_i8, tier1_engram.unigram.row_scale)
+        if getattr(tier1_engram, "unigram", None) is not None
+        else (0.0, 0)
+    )
+    ng_sq, ng_nz = _chunked_int8_table_stats(tier1_engram._ng_weight_i8, tier1_engram._ng_row_scale)
+
+    is_sharded = isinstance(tier1_engram, HeadParallelArmF3Engram)
+    if is_sharded and world_size > 1 and dist.is_available() and dist.is_initialized():
+        stats_t = torch.tensor(
+            [uni_sq, ng_sq, float(uni_nz), float(ng_nz)],
+            dtype=torch.float64,
+            device=device,
+        )
+        dist.all_reduce(stats_t, op=dist.ReduceOp.SUM)
+        uni_sq = float(stats_t[0].item())
+        ng_sq = float(stats_t[1].item())
+        uni_nz = int(round(float(stats_t[2].item())))
+        ng_nz = int(round(float(stats_t[3].item())))
+
+    unigram_norm = math.sqrt(max(0.0, uni_sq))
+    ngram_norm = math.sqrt(max(0.0, ng_sq))
+    table_norm = math.sqrt(max(0.0, uni_sq + ng_sq))
+    nonzero_rows = int(uni_nz + ng_nz)
+
+    # Build a deterministic 16-token probe synced across all ranks (including active canonical unigram rows if present)
+    vocab_size = int(trunk.config.vocab_size)
+    probe_len = 16
+    if rank == 0:
+        base_ids = [int((i % max(1, vocab_size - 1)) + 1) for i in range(probe_len)]
+        if getattr(tier1_engram, "unigram", None) is not None:
+            u_nz_idx = (tier1_engram.unigram.weight_i8 != 0).any(dim=-1).nonzero(as_tuple=False).view(-1)
+            if u_nz_idx.numel() > 0:
+                lut_i64 = tier1_engram.canon_lut_i64
+                picked: List[int] = []
+                for c_id_t in u_nz_idx[:16]:
+                    c_id = int(c_id_t.item())
+                    if 0 <= c_id < vocab_size and int(lut_i64[c_id].item()) == c_id:
+                        picked.append(c_id)
+                    else:
+                        matches = (lut_i64 == c_id).nonzero(as_tuple=False).view(-1)
+                        if matches.numel() > 0:
+                            picked.append(int(matches[0].item()))
+                    if len(picked) >= 8:
+                        break
+                for j, tid in enumerate(picked):
+                    base_ids[j] = tid
+        probe_ids = torch.tensor([base_ids], dtype=torch.int64, device=device)
+    else:
+        probe_ids = torch.empty((1, probe_len), dtype=torch.int64, device=device)
+
+    if world_size > 1 and dist.is_available() and dist.is_initialized():
+        dist.broadcast(probe_ids, src=0)
+
+    use_amp = bool(hw.bf16_supported and device.type == "cuda")
+    with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+        e_t1 = tier1_engram(probe_ids, update_bloom=False, validate_bounds=False)
+        e_t1_norm = float(e_t1.detach().float().norm().item())
+        out_with = forward_frozen_trunk_with_sidecar(
+            trunk,
+            probe_ids,
+            tier1_engram=tier1_engram,
+            sidecar=None,
+            num_loops=1,
+            grad_ckpt=False,
+        )
+        out_without = forward_frozen_trunk_with_sidecar(
+            trunk,
+            probe_ids,
+            tier1_engram=None,
+            sidecar=None,
+            num_loops=1,
+            grad_ckpt=False,
+        )
+        forward_delta_norm = float(
+            (out_with["u_out"].float() - out_without["u_out"].float()).norm().item()
+        )
+
+    active = bool(
+        engram_rows_per_head > 0
+        and math.isfinite(table_norm)
+        and table_norm > 0.0
+        and nonzero_rows > 0
+        and math.isfinite(e_t1_norm)
+        and e_t1_norm > 0.0
+        and math.isfinite(forward_delta_norm)
+        and forward_delta_norm > 0.0
+    )
+
+    tel = {
+        "engram_rows_per_head": engram_rows_per_head,
+        "table_norm": round(table_norm, 6),
+        "unigram_norm": round(unigram_norm, 6),
+        "ngram_norm": round(ngram_norm, 6),
+        "nonzero_rows": nonzero_rows,
+        "e_t1_norm": round(e_t1_norm, 6),
+        "forward_delta_norm": round(forward_delta_norm, 6),
+        "tier1_engram_layer": int(trunk.config.tier1_engram_layer),
+        "restored_from_ckpt": restored_from_ckpt,
+        "active": active,
+    }
+    if rank == 0:
+        print(
+            f"[sidecar_forge] Tier-1 Engram check: engram_rows_per_head={engram_rows_per_head:,} "
+            f"table_norm={table_norm:.6f} (unigram={unigram_norm:.6f}, ngram={ngram_norm:.6f}) "
+            f"nonzero_rows={nonzero_rows:,} forward_delta_norm={forward_delta_norm:.6f} "
+            f"layer={trunk.config.tier1_engram_layer} active={active}",
+            flush=True,
+        )
+
+    if require_tier1_engram:
+        if from_ckpt and not restored_from_ckpt:
+            raise RuntimeError(
+                "Tier-1 S3-1B Engram check FAILED (--require-tier1-engram): trunk checkpoint "
+                f"{trunk_info.get('source')!r} did not restore tier1_engram weights! "
+                "Pass --allow-missing-tier1-engram explicitly only if intentionally training without Tier-1 Engram."
+            )
+        if not active:
+            raise RuntimeError(
+                "Tier-1 S3-1B Engram check FAILED (--require-tier1-engram): Tier-1 Engram is NOT "
+                f"restored/active on forward pass! engram_rows_per_head={engram_rows_per_head}, "
+                f"table_norm={table_norm:.6f}, nonzero_rows={nonzero_rows}, "
+                f"e_t1_norm={e_t1_norm:.6f}, forward_delta_norm={forward_delta_norm:.6f}, "
+                f"layer={trunk.config.tier1_engram_layer}. "
+                "Pass --allow-missing-tier1-engram explicitly only for synthetic/no-Engram runs."
+            )
+    return tel
 
 
 # ---------------------------------------------------------------------------
@@ -1434,8 +1680,19 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
 
     try:
         validate_pack_name(args.pack_name)
+        stop_at_step = int(args.stop_at_step)
+        if stop_at_step < 0:
+            raise ValueError(f"--stop-at-step must be >= 0, got {stop_at_step}")
+        has_trunk_ckpt = bool(args.trunk_checkpoint and str(args.trunk_checkpoint).strip())
+        if args.require_tier1_engram and args.allow_missing_tier1_engram:
+            raise ValueError(
+                "Cannot specify both --require-tier1-engram and --allow-missing-tier1-engram"
+            )
+        require_tier1_engram = bool(
+            args.require_tier1_engram or (has_trunk_ckpt and not args.allow_missing_tier1_engram)
+        )
         allow_synth = bool(args.smoke_test or args.allow_synthetic)
-        if (not allow_synth) and (not args.trunk_checkpoint):
+        if (not allow_synth) and (not has_trunk_ckpt):
             raise ValueError(
                 "--trunk-checkpoint is required for production runs! "
                 "Pass --smoke-test or --allow-synthetic only for synthetic bring-up tests."
@@ -1494,6 +1751,17 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
             seed=int(args.seed),
             tiny_tier1_rows=128,
         )
+        tier1_check = verify_tier1_engram_restored_and_active(
+            trunk,
+            tier1_engram,
+            trunk_info=trunk_info,
+            device=device,
+            hw=hw,
+            rank=rank,
+            world_size=world_size,
+            require_tier1_engram=require_tier1_engram,
+        )
+        trunk_info["tier1_engram_check"] = tier1_check
 
         # Sidecar & Tier-2 Engram (same deterministic init across all ranks!)
         torch.manual_seed(int(args.seed) + 42_001)
@@ -1626,6 +1894,11 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
             return bool(int(vec[0].item()) > 0), bool(int(vec[1].item()) > 0)
 
         while global_step < max_steps:
+            # Honor --stop-at-step before starting a new step (e.g. if already resumed at >= N)
+            if stop_at_step > 0 and global_step >= stop_at_step:
+                stop_reason = "stop_at_step"
+                break
+
             # Check cooperative stop before starting step (distinguishing signal vs deadline across all ranks!)
             any_sig, any_dl = _sync_stop_reasons()
             if any_sig or any_dl:
@@ -1822,7 +2095,11 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
                 with open(metrics_jsonl_path, "a", encoding="utf-8") as mf:
                     mf.write(json.dumps(step_metric_rec, sort_keys=True) + "\n")
 
-            if rank == 0 and (global_step % max(1, int(args.log_every)) == 0 or global_step == max_steps):
+            if rank == 0 and (
+                global_step % max(1, int(args.log_every)) == 0
+                or global_step == max_steps
+                or (stop_at_step > 0 and global_step >= stop_at_step)
+            ):
                 dt = max(1e-6, time.perf_counter() - train_t0)
                 tok_s = tokens_this_run / dt
                 print(
@@ -1873,10 +2150,13 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 last_save_wall = time.monotonic()
 
-            # Mid-run signal/deadline check right after step completes
+            # Mid-run signal/deadline/stop-at-step check right after step completes
             any_sig_post, any_dl_post = _sync_stop_reasons()
             if any_sig_post or any_dl_post:
                 stop_reason = "signal" if any_sig_post else "deadline"
+                break
+            if stop_at_step > 0 and global_step >= stop_at_step and global_step < max_steps:
+                stop_reason = "stop_at_step"
                 break
 
         elapsed = max(1e-6, time.perf_counter() - train_t0)
@@ -1895,6 +2175,8 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
             "preset": pack_cfg.name,
             "stop_reason": stop_reason,
             "global_step": global_step,
+            "max_steps": max_steps,
+            "stop_at_step": stop_at_step,
             "micro_batch_size": micro_bs,
             "grad_accum_steps": grad_accum,
             "seq_len": seq_len,
@@ -1918,6 +2200,8 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
             "backend": asdict(hw),
             "world_size": world_size,
             "zero1": is_zero1,
+            "require_tier1_engram": require_tier1_engram,
+            "tier1_engram": tier1_check,
             **final_mem,
         }
         save_sidecar_atomic_checkpoint(
@@ -2040,6 +2324,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--micro-batch-size", type=int, default=2)
     p.add_argument("--grad-accum-steps", type=int, default=8)
     p.add_argument("--max-steps", type=int, default=1000)
+    p.add_argument(
+        "--stop-at-step",
+        type=int,
+        default=0,
+        help="Stop cleanly after global step N without shortening --max-steps (0 = disabled; preserves cosine LR & QAT schedule on resume)",
+    )
     p.add_argument("--num-loops", type=int, default=2)
     p.add_argument("--chunk-ce-size", type=int, default=512)
     p.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
@@ -2078,6 +2368,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Opt-in single-repo HF upload target (owner/repo); reads HF_TOKEN from env only")
     p.add_argument("--allow-synthetic", action="store_true",
                    help="Explicitly allow synthetic trunk/data streams (disabled by default in production)")
+    p.add_argument(
+        "--require-tier1-engram",
+        action="store_true",
+        help="Require restored non-zero S3-1B Tier-1 Engram weights active on forward pass (auto-enabled when --trunk-checkpoint is set unless --allow-missing-tier1-engram is passed)",
+    )
+    p.add_argument(
+        "--allow-missing-tier1-engram",
+        action="store_true",
+        help="Explicitly override auto-enabled --require-tier1-engram when using a --trunk-checkpoint without Tier-1 Engram weights",
+    )
     p.add_argument("--allow-uncalibrated-export", action="store_true",
                    help="Explicitly allow exporting a pack that failed the zero-trust mount calibration gate")
     p.add_argument("--allow-tight-vram", action="store_true",

@@ -71,7 +71,9 @@ from core0_lab.sidecar_forge.sidecar_arch import (
     unlearn_cartridge,
 )
 from core0_lab.sidecar_forge.train_sidecar_pack import (
+    SidecarTokenStream,
     build_arg_parser,
+    cosine_warmup_lr_mult,
     detect_hardware_backend,
     run_sidecar_training,
     step_neg_anchor_flags,
@@ -1306,6 +1308,333 @@ def test_pack_sidecar_shards() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 6C. --stop-at-step Horizon Preservation, --require-tier1-engram & train/val Guard
+# ---------------------------------------------------------------------------
+
+
+def test_stop_at_step_horizon_and_resume() -> None:
+    _banner("6C. Verifying --stop-at-step (preserves cosine LR & QAT horizon, exact atomic resume)...")
+    parser = build_arg_parser()
+    with tempfile.TemporaryDirectory(prefix="sidecar_stop_at_step_") as tmp:
+        tmp_p = Path(tmp)
+
+        # Reject negative --stop-at-step
+        try:
+            run_sidecar_training(
+                parser.parse_args([
+                    "--preset", "tiny_cpu_test",
+                    "--pack-name", "neg_stop_pack",
+                    "--output-dir", str(tmp_p / "neg"),
+                    "--force-cpu",
+                    "--allow-synthetic",
+                    "--stop-at-step", "-1",
+                ])
+            )
+            raise AssertionError("Expected negative --stop-at-step to raise ValueError!")
+        except ValueError:
+            pass
+
+        common = [
+            "--preset", "tiny_cpu_test",
+            "--pack-name", "stop_step_pack",
+            "--seq-len", "32",
+            "--micro-batch-size", "2",
+            "--grad-accum-steps", "2",
+            "--max-steps", "8",
+            "--warmup-steps", "2",
+            "--lr", "3e-4",
+            "--min-lr-ratio", "0.10",
+            "--qat-start-frac", "0.75",
+            "--force-cpu",
+            "--no-zero1",
+            "--allow-synthetic",
+            "--seed", "909",
+            "--log-every", "1",
+        ]
+
+        # Continuous 8-step reference (QAT triggers at floor(8 * 0.75) = step 6)
+        cont_dir = tmp_p / "cont8"
+        res_cont = run_sidecar_training(
+            parser.parse_args(common + ["--output-dir", str(cont_dir)])
+        )
+        assert res_cont["train_summary"]["stop_reason"] == "completed"
+        assert res_cont["train_summary"]["global_step"] == 8
+        assert res_cont["train_summary"]["qat_active"] is True
+        cont_rows = [
+            json.loads(ln)
+            for ln in (cont_dir / "train_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert len(cont_rows) == 8
+
+        # Part 1: stop cleanly at step 3 while keeping max_steps=8!
+        split_dir = tmp_p / "split8"
+        res_p1 = run_sidecar_training(
+            parser.parse_args(common + ["--output-dir", str(split_dir), "--stop-at-step", "3"])
+        )
+        s1 = res_p1["train_summary"]
+        assert s1["stop_reason"] == "stop_at_step", f"Expected stop_at_step, got {s1['stop_reason']}"
+        assert s1["global_step"] == 3
+        assert s1["max_steps"] == 8
+        assert s1["stop_at_step"] == 3
+        assert s1["qat_active"] is False, "QAT must NOT prematurely trigger at step 3 when max_steps=8!"
+        assert res_p1["export"] is None, "Must NOT prematurely export .omnipack on --stop-at-step!"
+        assert (split_dir / "latest" / "trainer_state.pt").is_file()
+        assert (split_dir / "latest" / "metadata.json").is_file()
+
+        p1_rows = [
+            json.loads(ln)
+            for ln in (split_dir / "train_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert len(p1_rows) == 3
+        # Verify step 3 LR matches total_steps=8 (NOT premature cosine floor of total_steps=3!)
+        exp_lr_step3_full = 3e-4 * cosine_warmup_lr_mult(3, total_steps=8, warmup_steps=2, min_lr_ratio=0.10)
+        premature_lr_step3 = 3e-4 * cosine_warmup_lr_mult(3, total_steps=3, warmup_steps=2, min_lr_ratio=0.10)
+        assert math.isclose(p1_rows[2]["lr"], exp_lr_step3_full, rel_tol=1e-7)
+        assert p1_rows[2]["lr"] > premature_lr_step3 * 5.0
+        assert all(not r["qat_active"] for r in p1_rows)
+
+        # Idempotency check: re-running with --stop-at-step 3 executes 0 additional steps
+        res_idem = run_sidecar_training(
+            parser.parse_args(common + ["--output-dir", str(split_dir), "--stop-at-step", "3"])
+        )
+        assert res_idem["train_summary"]["global_step"] == 3
+        assert res_idem["train_summary"]["stop_reason"] == "stop_at_step"
+        assert res_idem["train_summary"]["tokens_this_run"] == 0
+
+        # Part 2: resume cleanly past N=3 all the way to max_steps=8
+        res_p2 = run_sidecar_training(
+            parser.parse_args(common + ["--output-dir", str(split_dir)])
+        )
+        s2 = res_p2["train_summary"]
+        assert s2["stop_reason"] == "completed"
+        assert s2["global_step"] == 8
+        assert s2["qat_active"] is True
+        assert s2["total_tokens"] == res_cont["train_summary"]["total_tokens"]
+
+        split_rows = [
+            json.loads(ln)
+            for ln in (split_dir / "train_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert len(split_rows) == 8
+        for r_c, r_s in zip(cont_rows, split_rows):
+            assert r_c["step"] == r_s["step"]
+            assert r_c["qat_active"] == r_s["qat_active"]
+            assert math.isclose(r_c["lr"], r_s["lr"], rel_tol=1e-7)
+            assert math.isclose(r_c["dom_loss"], r_s["dom_loss"], abs_tol=1e-5)
+
+        # Exact weight parity between continuous 8-step run and stop-at-step=3 + resume run
+        ck_cont = torch.load(cont_dir / "latest" / "trainer_state.pt", map_location="cpu", weights_only=False)
+        ck_split = torch.load(split_dir / "latest" / "trainer_state.pt", map_location="cpu", weights_only=False)
+        for k, v_c in ck_cont["sidecar_state_dict"].items():
+            v_s = ck_split["sidecar_state_dict"][k]
+            assert torch.allclose(v_c.float(), v_s.float(), atol=1e-5), f"Resume weight mismatch on {k}"
+
+    print("  --stop-at-step horizon preservation & bit-exact resume: PASS")
+
+
+def test_require_tier1_engram_and_shard_dir_guard() -> None:
+    _banner("6D. Verifying --require-tier1-engram runtime assertion & train/val shard discovery guard...")
+    from dataclasses import asdict as _asdict
+    from core0_lab.m3_train.arm_f3_bloom import build_arm_f3_tier1_engram_from_bloom
+    from core0_lab.tandem_wsd.bus_v31 import create_arm_f3_trunk_config
+    from core0_lab.tandem_wsd.wsd_trainer import _snapshot_engram_state, save_atomic_checkpoint
+
+    parser = build_arg_parser()
+    with tempfile.TemporaryDirectory(prefix="sidecar_t1_and_shards_") as tmp:
+        tmp_p = Path(tmp)
+
+        # Build a realistic tiny Core0 trunk checkpoint matching m3_train schema
+        torch.manual_seed(1234)
+        pack_cfg = get_sidecar_preset("tiny_cpu_test")
+        tcfg = create_arm_f3_trunk_config("tiny_test", grad_ckpt=False)
+        tcfg.vocab_size = pack_cfg.abi.vocab_size
+        tcfg.hidden_size = pack_cfg.abi.hidden_size
+        trunk = Core0LoopedTrunk(tcfg)
+
+        t1_active, bloom_info = build_arm_f3_tier1_engram_from_bloom(
+            vocab_size=tcfg.vocab_size,
+            rows_per_head=128,
+            canon_lut=None,
+            bloom_bin_path=None,
+            fallback_bloom_counters=1024,
+        )
+        # Populate realistic non-zero trained INT8 weights + scales in unigram & n-gram subtables
+        with torch.no_grad():
+            t1_active.unigram.weight_i8[1:65].copy_(
+                torch.randint(-24, 25, t1_active.unigram.weight_i8[1:65].shape, dtype=torch.int8)
+            )
+            t1_active.unigram.weight_i8[1, 0] = 24  # guarantee >= 1 non-zero unigram row
+            t1_active.unigram.row_scale[1:65].fill_(0.005)
+            t1_active._ng_weight_i8[:, :32, :].copy_(
+                torch.randint(-24, 25, t1_active._ng_weight_i8[:, :32, :].shape, dtype=torch.int8)
+            )
+            t1_active._ng_weight_i8[0, 0, 0] = 24
+            t1_active._ng_row_scale[:, :32].fill_(0.005)
+
+        t1_zero, _ = build_arm_f3_tier1_engram_from_bloom(
+            vocab_size=tcfg.vocab_size,
+            rows_per_head=128,
+            canon_lut=None,
+            bloom_bin_path=None,
+            fallback_bloom_counters=1024,
+        )
+
+        def _write_trunk_ckpt(ckpt_dir: Path, tier1_obj) -> Path:
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "global_step": 100,
+                "total_tokens": 131_072,
+                "trunk_state_dict": {k: v.detach().cpu() for k, v in trunk.state_dict().items()},
+                "tier1_engram": _snapshot_engram_state(tier1_obj) if tier1_obj is not None else None,
+                "m3_meta": {
+                    "trunk_config": _asdict(tcfg),
+                    "tier1_engram_config": _asdict(tier1_obj.config) if tier1_obj is not None else None,
+                    "bloom_info": bloom_info,
+                },
+            }
+            save_atomic_checkpoint(ckpt_dir / "trainer_state.pt", payload)
+            return ckpt_dir
+
+        ckpt_ok = _write_trunk_ckpt(tmp_p / "ckpt_with_t1", t1_active)
+        ckpt_missing = _write_trunk_ckpt(tmp_p / "ckpt_missing_t1", None)
+        ckpt_zero = _write_trunk_ckpt(tmp_p / "ckpt_zero_t1", t1_zero)
+
+        base_flags = [
+            "--preset", "tiny_cpu_test",
+            "--pack-name", "t1_guard_pack",
+            "--seq-len", "32",
+            "--micro-batch-size", "2",
+            "--grad-accum-steps", "1",
+            "--max-steps", "4",
+            "--stop-at-step", "1",
+            "--warmup-steps", "1",
+            "--force-cpu",
+            "--no-zero1",
+            "--allow-synthetic",
+            "--seed", "42",
+        ]
+
+        # (a) --trunk-checkpoint auto-enables --require-tier1-engram and SUCCEEDS when Tier-1 is restored & active
+        res_ok = run_sidecar_training(
+            parser.parse_args(base_flags + ["--trunk-checkpoint", str(ckpt_ok), "--output-dir", str(tmp_p / "out_ok")])
+        )
+        t1_tel = res_ok["train_summary"]["tier1_engram"]
+        assert res_ok["train_summary"]["require_tier1_engram"] is True
+        assert t1_tel["active"] is True
+        assert t1_tel["engram_rows_per_head"] == 128
+        assert t1_tel["table_norm"] > 0.0
+        assert t1_tel["forward_delta_norm"] > 0.0
+        assert t1_tel["restored_from_ckpt"] is True
+
+        # (b) --trunk-checkpoint with missing tier1_engram RAISES RuntimeError automatically!
+        try:
+            run_sidecar_training(
+                parser.parse_args(
+                    base_flags + ["--trunk-checkpoint", str(ckpt_missing), "--output-dir", str(tmp_p / "out_miss")]
+                )
+            )
+            raise AssertionError("Expected missing tier1_engram in --trunk-checkpoint to raise RuntimeError!")
+        except RuntimeError as exc:
+            assert "Tier-1" in str(exc)
+
+        # (c) --allow-missing-tier1-engram explicitly overrides auto-enabled guard
+        res_allow = run_sidecar_training(
+            parser.parse_args(
+                base_flags
+                + [
+                    "--trunk-checkpoint", str(ckpt_missing),
+                    "--allow-missing-tier1-engram",
+                    "--output-dir", str(tmp_p / "out_allow"),
+                ]
+            )
+        )
+        assert res_allow["train_summary"]["require_tier1_engram"] is False
+        assert res_allow["train_summary"]["tier1_engram"]["active"] is False
+
+        # (d) --trunk-checkpoint with all-zero (untrained/unrestored) tier1_engram RAISES RuntimeError!
+        try:
+            run_sidecar_training(
+                parser.parse_args(
+                    base_flags + ["--trunk-checkpoint", str(ckpt_zero), "--output-dir", str(tmp_p / "out_zero")]
+                )
+            )
+            raise AssertionError("Expected all-zero tier1_engram in --trunk-checkpoint to raise RuntimeError!")
+        except RuntimeError as exc:
+            assert "Tier-1" in str(exc)
+
+        # (e) Explicit --require-tier1-engram on synthetic zero-init trunk RAISES RuntimeError
+        try:
+            run_sidecar_training(
+                parser.parse_args(
+                    base_flags + ["--require-tier1-engram", "--output-dir", str(tmp_p / "out_synth_req")]
+                )
+            )
+            raise AssertionError("Expected --require-tier1-engram on zero-init synthetic trunk to raise RuntimeError!")
+        except RuntimeError:
+            pass
+
+        # (f) Conflicting --require-tier1-engram + --allow-missing-tier1-engram RAISES ValueError
+        try:
+            run_sidecar_training(
+                parser.parse_args(
+                    base_flags
+                    + [
+                        "--require-tier1-engram",
+                        "--allow-missing-tier1-engram",
+                        "--output-dir", str(tmp_p / "out_conflict"),
+                    ]
+                )
+            )
+            raise AssertionError("Expected conflicting tier1 flags to raise ValueError!")
+        except ValueError:
+            pass
+
+        # (g) Recursive shard discovery guard: parent dir containing BOTH train/ and val/ restricts strictly to train/!
+        shard_root = tmp_p / "packed_dataset"
+        (shard_root / "train").mkdir(parents=True)
+        (shard_root / "val").mkdir(parents=True)
+        np.full(512, 111, dtype=np.uint16).tofile(shard_root / "train" / "shard_0000.u16")
+        np.full(512, 999, dtype=np.uint16).tofile(shard_root / "val" / "shard_0000.u16")
+
+        stream_parent = SidecarTokenStream(
+            "guard_parent",
+            shard_dir=shard_root,
+            vocab_size=65_536,
+            seq_len=32,
+            rank=0,
+            world_size=1,
+            allow_synthetic=False,
+        )
+        assert stream_parent.val_exclusion_warning is not None
+        assert "val/" in stream_parent.val_exclusion_warning
+        assert stream_parent.effective_shard_dir == shard_root / "train"
+        assert len(stream_parent.shard_files) == 1
+        assert stream_parent.shard_files[0].parent == shard_root / "train"
+        for _ in range(8):
+            b = stream_parent.next_batch(2)
+            assert int((b["token_ids"] == 999).sum().item()) == 0, "Held-out val/ token leaked into training stream!"
+            assert bool((b["token_ids"] == 111).all())
+
+        # Direct train/ subdir has zero warning
+        stream_train = SidecarTokenStream(
+            "guard_train",
+            shard_dir=shard_root / "train",
+            vocab_size=65_536,
+            seq_len=32,
+            rank=0,
+            world_size=1,
+            allow_synthetic=False,
+        )
+        assert stream_train.val_exclusion_warning is None
+        assert len(stream_train.shard_files) == 1
+
+    print("  --require-tier1-engram runtime guard & train/val shard discovery guard: PASS")
+
+
+# ---------------------------------------------------------------------------
 # 7. 4-Rank CPU Gloo Multi-Rank Test (Exact 4x RTX 3090 Topology!)
 # ---------------------------------------------------------------------------
 
@@ -1411,6 +1740,8 @@ def main() -> int:
     test_atomic_save_resume_and_donor_script()
     test_coding_controlled_scaling_schedule_parity()
     test_pack_sidecar_shards()
+    test_stop_at_step_horizon_and_resume()
+    test_require_tier1_engram_and_shard_dir_guard()
     print("\nALL SINGLE-RANK CPU SIDECAR FORGE TESTS PASSED!", flush=True)
     return 0
 

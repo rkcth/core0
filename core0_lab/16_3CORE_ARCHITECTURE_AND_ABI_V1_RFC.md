@@ -1,7 +1,7 @@
 # RFC: 3-Core Modular Bus Architecture (`Core 0` / `Reasoning Core` / `Perception Core`), Hardened `Bus ABI v1` & `R = 1..16` Loop Plan
 
 *Status: Open Request for Feedback (`2027-01-01`, pre-Phase-2 `5B → 20B` freeze) · License: `Apache-2.0`*
-*Independent Adversarial Audits: [Gemini Carbon High](15_CARBON_ADVERSARIAL_3CORE_ABI_AUDIT.md) · [Amazon Ergo 1.0](15_ERGO_ADVERSARIAL_3CORE_ABI_AUDIT.md)*
+*Independent Adversarial Audits: [Gemini Carbon High (3-Core ABI)](15_CARBON_ADVERSARIAL_3CORE_ABI_AUDIT.md) · [Amazon Ergo 1.0 (3-Core ABI)](15_ERGO_ADVERSARIAL_3CORE_ABI_AUDIT.md) · [Gemini Carbon High (`0 → 5B` Phase-1 Retrospective)](17_CARBON_5B_PHASE1_RETROSPECTIVE_AUDIT.md)*
 *Collaborator Review & Feedback: Ricardo (`@rdamico84`) & Greppy*
 *Related: [Sidecar Dataset Spec](sidecar_forge/DATASET_SPEC.md) · [Prose, Chat, Portuguese & Kid-Safe Conditioning Hunt](sidecar_forge/PROSE_CHAT_DATASET_HUNT.md)*
 
