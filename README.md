@@ -9,7 +9,7 @@
 [![HuggingFace: rkcth/Core0-500M-dev](https://img.shields.io/badge/HuggingFace-Core0--500M--dev-yellow.svg)](https://huggingface.co/rkcth/Core0-500M-dev)
 [![Live Training](https://img.shields.io/badge/Live%20Training-Day%201%20%C2%B7%200.52B%20tok-0ea5e9.svg)](docs/day_001_eval.json)
 
-[**3-Minute Visual Guide**](docs/HOW_CORE0_WORKS.md) · [**Technical Whitepaper & Quickstart**](docs/WHITEPAPER.md) · [**4× 3090 Donor Quickstart**](core0_lab/sidecar_forge/DONOR_QUICKSTART_4X3090.md) · [**Sidecar Dataset Spec**](core0_lab/sidecar_forge/DATASET_SPEC.md) · [**HuggingFace Weights & Tokenizer**](https://huggingface.co/rkcth/Core0-500M-dev)
+[**3-Minute Visual Guide**](docs/HOW_CORE0_WORKS.md) · [**Technical Whitepaper & Quickstart**](docs/WHITEPAPER.md) · [**3-Core & Bus ABI v1 RFC**](core0_lab/16_3CORE_ARCHITECTURE_AND_ABI_V1_RFC.md) · [**4× 3090 Donor Quickstart**](core0_lab/sidecar_forge/DONOR_QUICKSTART_4X3090.md) · [**Sidecar Dataset Spec**](core0_lab/sidecar_forge/DATASET_SPEC.md) · [**HuggingFace Weights & Tokenizer**](https://huggingface.co/rkcth/Core0-500M-dev)
 
 </div>
 
@@ -62,8 +62,10 @@ Core 0's four hidden-state sockets are co-trained alongside rotating "sparring" 
 | :--- | :--- |
 | [**3-Minute Visual Guide (`docs/HOW_CORE0_WORKS.md`)**](docs/HOW_CORE0_WORKS.md) | Plain-English walkthrough of the MBM architecture, a concrete worked `<c>/<frame>/<ptr>` trace, and the nightly compute guide |
 | [**Full Technical Details & Whitepaper (`docs/WHITEPAPER.md`)**](docs/WHITEPAPER.md) | Complete R9700 silicon gate scorecards, Day-1 evaluation breakdowns, architecture specs, and CPU-only Quickstart & build commands |
+| [**3-Core Architecture & Bus ABI v1 RFC (`core0_lab/16_3CORE_ARCHITECTURE_AND_ABI_V1_RFC.md`)**](core0_lab/16_3CORE_ARCHITECTURE_AND_ABI_V1_RFC.md) | 3-Core (`Core 0` / `Reasoning` / `Perception`) motherboard roadmap, hardened `Bus ABI v1`, `R=1..16` loop plan, and clean-context adversarial audits ([Carbon](core0_lab/15_CARBON_ADVERSARIAL_3CORE_ABI_AUDIT.md), [Ergo](core0_lab/15_ERGO_ADVERSARIAL_3CORE_ABI_AUDIT.md)) |
 | [**4× RTX 3090 Donor Quickstart (`core0_lab/sidecar_forge/DONOR_QUICKSTART_4X3090.md`)**](core0_lab/sidecar_forge/DONOR_QUICKSTART_4X3090.md) | Turnkey detached Docker launcher (`--box coding-1.5b`, `--box stem-1.5b`, `--box lang-228m`), 5-min smoke test, and zero-loss morning curfew cron |
 | [**Sidecar Dataset Spec & Packer (`core0_lab/sidecar_forge/DATASET_SPEC.md`)**](core0_lab/sidecar_forge/DATASET_SPEC.md) | Agent-ready permissive SPDX dataset playbook + CPU-only `pack_sidecar_shards.py` with `0.0%` Sealed-Vault decontamination and `--verify-only` audit |
+| [**Prose, Chat, Portuguese & Kid-Safe Dataset Hunt (`core0_lab/sidecar_forge/PROSE_CHAT_DATASET_HUNT.md`)**](core0_lab/sidecar_forge/PROSE_CHAT_DATASET_HUNT.md) | Live-verified permissive-SPDX human prose, multi-turn chat, Brazilian Portuguese (`pt-BR`), and age-band conditioning dataset audit & packing recipes |
 | [**HuggingFace Hub (`rkcth/Core0-500M-dev`)**](https://huggingface.co/rkcth/Core0-500M-dev) | Frozen `64K` (`uint16`) tokenizer, code-safe Engram LUT, SPDX corpus manifest, daily eval receipts, and upcoming milestone weights |
 
 <div align="center">

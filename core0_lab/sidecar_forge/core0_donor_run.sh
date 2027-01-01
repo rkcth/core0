@@ -57,7 +57,7 @@ STOP_TIMEOUT="300"
 DRY_RUN="0"
 EXTRA_ARGS=()
 
-ALLOWED_LANGS=("python" "rust" "cpp" "typescript" "sql" "german" "stem" "math" "physics" "prose-en" "chat")
+ALLOWED_LANGS=("python" "rust" "cpp" "typescript" "sql" "german" "portuguese" "stem" "math" "physics" "prose-en" "chat")
 
 usage() {
     cat <<'EOF'
