@@ -920,12 +920,17 @@ def test_pack_sidecar_shards() -> None:
         assert v_manifest["counts"]["accepted_docs"] == 5
         assert v_manifest["sealed_vault_overlap_rate"] == 0.0
 
-        # (e) Coding domain_kind rejects CC-BY-4.0 & rejects non-permissive --default-license;
-        #     --allow-stranger-domain admits bio_med & verilog when explicitly requested.
+        # (e) Coding domain_kind rejects CC-BY-4.0 & CC-BY-SA-4.0, while coding-mixed accepts
+        #     MIT + CC-BY-SA-4.0 (+ CC-BY-4.0/ODC-By-1.0) and rejects GPL/NC/ND/GFDL/SSPL/NOASSERTION/missing.
         coding_in = tmp_p / "coding_check.jsonl"
         with open(coding_in, "w", encoding="utf-8") as f:
             f.write(json.dumps({"text": clean_docs[0], "license": "MIT"}) + "\n")
             f.write(json.dumps({"text": clean_docs[1], "license": "CC-BY-4.0"}) + "\n")
+            f.write(json.dumps({"text": clean_docs[2], "license": "CC-BY-SA-4.0"}) + "\n")
+            f.write(json.dumps({"text": clean_docs[3], "license": "GPL-3.0"}) + "\n")
+            f.write(json.dumps({"text": clean_docs[4], "license": "CC-BY-NC-4.0"}) + "\n")
+            f.write(json.dumps({"text": clean_docs[5], "license": "NOASSERTION"}) + "\n")
+            f.write(json.dumps({"text": clean_docs[6]}) + "\n")  # missing license
         c_manifest = packer.pack_sidecar_shards(
             inputs=[coding_in],
             output_dir=tmp_p / "packed_coding",
@@ -933,7 +938,24 @@ def test_pack_sidecar_shards() -> None:
             domain_kind="coding",
         )
         assert c_manifest["counts"]["accepted_docs"] == 1
-        assert c_manifest["rejections"]["license_rejected"] == 1
+        assert c_manifest["rejections"]["license_rejected"] == 5
+        assert c_manifest["rejections"]["license_missing"] == 1
+
+        # coding-mixed: accepts MIT + CC-BY-4.0 + CC-BY-SA-4.0 while still rejecting GPL-3.0, CC-BY-NC-4.0, NOASSERTION, missing
+        cm_dir = tmp_p / "packed_coding_mixed"
+        cm_manifest = packer.pack_sidecar_shards(
+            inputs=[coding_in],
+            output_dir=cm_dir,
+            domain="coding_mixed_check",
+            domain_kind="coding-mixed",
+        )
+        assert cm_manifest["domain_kind"] == "coding-mixed"
+        assert cm_manifest["counts"]["accepted_docs"] == 3
+        assert cm_manifest["rejections"]["license_rejected"] == 3
+        assert cm_manifest["rejections"]["license_missing"] == 1
+        assert set(cm_manifest["spdx_licenses_seen"].keys()) == {"MIT", "CC-BY-4.0", "CC-BY-SA-4.0"}
+        cm_ver = packer.verify_sidecar_shards(cm_dir)
+        assert cm_ver["verified"] is True, f"coding-mixed --verify-only failed: {cm_ver['errors']}"
 
         try:
             packer.pack_sidecar_shards(
@@ -958,7 +980,136 @@ def test_pack_sidecar_shards() -> None:
         assert stranger_manifest["rejections"]["quarantine_rtl"] == 0
         assert stranger_manifest["counts"]["accepted_docs"] == 52  # 50 clean + 1 biomed + 1 verilog
 
-        # (f) Tampered vault file fails SHA-256 verification cleanly
+        # (f) Round-robin interleaving + deterministic reservoir shuffle buffer (--shard-tokens 400):
+        #     2 distinct files (lang_a.jsonl & lang_b.jsonl) -> shard 0 MUST contain docs from BOTH,
+        #     and two runs with the same --seed MUST produce bit-identical shard SHA-256s!
+        mix_in_dir = tmp_p / "mix_two_langs"
+        mix_in_dir.mkdir(parents=True)
+        with open(mix_in_dir / "lang_a.jsonl", "w", encoding="utf-8") as fa:
+            for i in range(40):
+                txt = (
+                    f"# File: pkg_alpha/mod_{i}.py\n"
+                    f"def LANG_ALPHA_FUNC_{i}(values):\n"
+                    f"    total = sum(v * {i + 2} for v in values)\n"
+                    f"    return total + len(values) + {i}\n"
+                )
+                fa.write(json.dumps({"text": txt, "license": "MIT"}) + "\n")
+        with open(mix_in_dir / "lang_b.jsonl", "w", encoding="utf-8") as fb:
+            for i in range(40):
+                txt = (
+                    f"// File: crate_beta/src/lib_{i}.rs\n"
+                    f"pub fn LANG_BETA_FUNC_{i}(xs: &[i64]) -> i64 {{\n"
+                    f"    xs.iter().map(|v| v * {i + 3}).sum::<i64>() + {i}\n"
+                    f"}}\n"
+                )
+                fb.write(json.dumps({"text": txt, "license": "Apache-2.0"}) + "\n")
+
+        mix_out_1 = tmp_p / "mix_run_1"
+        mix_out_2 = tmp_p / "mix_run_2"
+        mix_args_common = [
+            sys.executable,
+            str(script_py),
+            "--input",
+            str(mix_in_dir),
+            "--domain",
+            "coding_mix_test",
+            "--domain-kind",
+            "coding",
+            "--shard-tokens",
+            "400",
+            "--interleave",
+            "--shuffle-buffer",
+            "32",
+            "--seed",
+            "2026",
+            "--min-chars",
+            "64",
+        ]
+        m1 = json.loads(
+            subprocess.run(
+                mix_args_common + ["--output-dir", str(mix_out_1)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        m2 = json.loads(
+            subprocess.run(
+                mix_args_common + ["--output-dir", str(mix_out_2)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        assert m1["interleave"] is True
+        assert m1["shuffle_buffer"] == 32
+        assert m1["seed"] == 2026
+        assert len(m1["train_shards"]) >= 3, f"Expected >=3 small train shards, got {len(m1['train_shards'])}"
+        # Bit-identical SHA-256 across all train & val shards for identical --seed!
+        assert [s["sha256"] for s in m1["train_shards"]] == [s["sha256"] for s in m2["train_shards"]]
+        assert [s["doc_offsets_sha256"] for s in m1["train_shards"]] == [
+            s["doc_offsets_sha256"] for s in m2["train_shards"]
+        ]
+        assert [s["sha256"] for s in m1["val_shards"]] == [s["sha256"] for s in m2["val_shards"]]
+        # Decode shard 0 and prove it contains BOTH lang_a and lang_b documents!
+        tok_obj, _ = packer.load_verified_tokenizer()
+        s0_mix = np.fromfile(mix_out_1 / m1["train_shards"][0]["file"], dtype="<u2")
+        s0_off = np.fromfile(mix_out_1 / m1["train_shards"][0]["doc_offsets_file"], dtype="<u8")
+        decoded_docs = [
+            tok_obj.decode(s0_mix[int(s0_off[k]) + 1 : int(s0_off[k + 1]) - 1].tolist())
+            for k in range(len(s0_off) - 1)
+        ]
+        has_alpha = any("LANG_ALPHA_FUNC_" in d for d in decoded_docs)
+        has_beta = any("LANG_BETA_FUNC_" in d for d in decoded_docs)
+        assert has_alpha and has_beta, (
+            f"Shard 0 failed uniform mix check! has_alpha={has_alpha}, has_beta={has_beta}, docs={len(decoded_docs)}"
+        )
+        assert packer.verify_sidecar_shards(mix_out_1)["verified"] is True
+
+        # Also test bounded 32-file window interleaving when > 64 input files (70 files)
+        many_dir = tmp_p / "many_70_files"
+        many_dir.mkdir(parents=True)
+        for fi in range(70):
+            with open(many_dir / f"src_{fi:03d}.jsonl", "w", encoding="utf-8") as ff:
+                ff.write(
+                    json.dumps(
+                        {
+                            "text": (
+                                f"# File: shard_src_{fi:03d}/worker.py\n"
+                                f"def compute_metric_{fi}(xs):\n"
+                                f"    return sum((x + {fi}) * 3 for x in xs) + {fi + 11}\n"
+                            ),
+                            "license": "MIT",
+                        }
+                    )
+                    + "\n"
+                )
+        many_m1 = packer.pack_sidecar_shards(
+            inputs=[many_dir],
+            output_dir=tmp_p / "many_out_1",
+            domain="many_files_test",
+            domain_kind="coding",
+            shard_tokens=600,
+            min_chars=64,
+            interleave=True,
+            shuffle_buffer=32,
+            seed=2026,
+        )
+        many_m2 = packer.pack_sidecar_shards(
+            inputs=[many_dir],
+            output_dir=tmp_p / "many_out_2",
+            domain="many_files_test",
+            domain_kind="coding",
+            shard_tokens=600,
+            min_chars=64,
+            interleave=True,
+            shuffle_buffer=32,
+            seed=2026,
+        )
+        assert many_m1["counts"]["accepted_docs"] == 70
+        assert [s["sha256"] for s in many_m1["train_shards"]] == [s["sha256"] for s in many_m2["train_shards"]]
+
+        # (g) Tampered vault file fails SHA-256 verification cleanly
         bad_vault_p = tmp_p / "fake_vault.bin.zst"
         bad_vault_p.write_bytes(b"corrupted")
         try:
@@ -969,7 +1120,8 @@ def test_pack_sidecar_shards() -> None:
 
     print(
         f"  pack_sidecar_shards.py PASS (150+ docs across JSONL/GZ/Parquet, "
-        f"val={val_expected_count}, 3/3 vault probes blocked, tamper caught, SidecarTokenStream OK)"
+        f"val={val_expected_count}, interleave+shuffle bit-identical, >64-file bounded windows, "
+        f"coding-mixed gate, 3/3 vault probes blocked, tamper caught, SidecarTokenStream OK)"
     )
 
 

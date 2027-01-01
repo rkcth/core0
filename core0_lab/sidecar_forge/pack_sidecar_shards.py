@@ -17,11 +17,14 @@ Enforces ALL 6 Core 0 Hard Guarantees:
   5. Exact Core 0 64K Tokenizer (`core0_64k_tokenizer.json`, exact SHA-256
      pinned), framing every accepted doc as `[TOK_BOS (65472), ...ids...,
      TOK_EOS (65473)]` in little-endian `uint16` (`<u2`).
-  6. Atomic Shard Writes (`fsync` + `os.replace`) + Deterministic 1% Validation
-     Split (`SHA-256(doc_utf8)[:4] % 100 == 0` -> `val/val_0000.u16`, remaining
-     99% -> `train/shard_NNNN.u16`), exact `.doc_offsets.u64` (`<u8`), and a
-     cryptographically hashed `shard_manifest.json` auditable via
-     `--verify-only <output_dir>`.
+  6. Deterministic Multi-File Round-Robin Interleaving (`--interleave`, default
+     ON, bounded open-FD windows of 32 when > 64 files) + Deterministic
+     Reservoir Shuffle Buffer (`--shuffle-buffer 50000`, `--seed 2026`) before
+     sharding, Atomic Shard Writes (`fsync` + `os.replace`) + Deterministic 1%
+     Validation Split (`SHA-256(doc_utf8)[:4] % 100 == 0` ->
+     `val/val_0000.u16`, remaining 99% -> `train/shard_NNNN.u16`), exact
+     `.doc_offsets.u64` (`<u8`), and a cryptographically hashed
+     `shard_manifest.json` auditable via `--verify-only <output_dir>`.
 """
 
 from __future__ import annotations
@@ -38,11 +41,12 @@ import argparse
 import gzip
 import hashlib
 import json
+import random
 import re
 import resource
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
@@ -81,8 +85,13 @@ EXPECTED_TOKENIZER_SHA256 = "1650bcd16d8ecf9c1705373b1e569c8c4d008b0ba06c3b89401
 EXPECTED_VAULT_SHA256 = "b0ffb88904cfb1c342c266566a8ae817b8d368cfcbb54477984548bda6e34ece"
 
 PACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-VALID_DOMAIN_KINDS = ("stem", "coding", "prose")
+VALID_DOMAIN_KINDS = ("stem", "coding", "coding-mixed", "prose")
 MANIFEST_SCHEMA_VERSION = "1.0.0"
+
+DEFAULT_SHUFFLE_BUFFER = 50_000
+DEFAULT_SEED = 2026
+INTERLEAVE_MAX_OPEN_ALL = 64
+INTERLEAVE_WINDOW_SIZE = 32
 
 # ---------------------------------------------------------------------------
 # 2. Strict Permissive SPDX Gate (0 GPL/AGPL/LGPL/NC/ND/Proprietary/Unknown)
@@ -189,7 +198,7 @@ def _is_single_spdx_allowed(lic: str, domain_kind: str) -> bool:
         return False
     if domain_kind == "coding":
         return low in PERMISSIVE_CODE_LICENSES
-    # stem / prose
+    # coding-mixed / stem / prose
     if low in PERMISSIVE_STEM_PROSE_LICENSES:
         return True
     if any(url_pat in low for url_pat in SAFE_CC_URL_SUBSTRINGS):
@@ -477,27 +486,32 @@ def iter_input_rows(
     lname = file_path.name.lower()
     if lname.endswith(".parquet"):
         pf = pq.ParquetFile(file_path)
-        avail = set(pf.schema.names)
-        if text_col not in avail:
-            raise ValueError(
-                f"Parquet file {file_path} missing --text-col {text_col!r}; available columns: {sorted(avail)}"
-            )
-        cols = [text_col]
-        if license_col in avail and license_col not in cols:
-            cols.append(license_col)
-        for mc in _META_COLUMNS:
-            if mc in avail and mc not in cols:
-                cols.append(mc)
-        for batch in pf.iter_batches(batch_size=1024, columns=cols):
-            bdict = batch.to_pydict()
-            n_rows = len(bdict[text_col])
-            for i in range(n_rows):
-                row = {c: bdict[c][i] for c in cols}
-                yield (
-                    row.get(text_col),
-                    _extract_row_license(row, license_col, default_license),
-                    _extract_row_meta(row),
+        try:
+            avail = set(pf.schema.names)
+            if text_col not in avail:
+                raise ValueError(
+                    f"Parquet file {file_path} missing --text-col {text_col!r}; available columns: {sorted(avail)}"
                 )
+            cols = [text_col]
+            if license_col in avail and license_col not in cols:
+                cols.append(license_col)
+            for mc in _META_COLUMNS:
+                if mc in avail and mc not in cols:
+                    cols.append(mc)
+            for batch in pf.iter_batches(batch_size=1024, columns=cols):
+                bdict = batch.to_pydict()
+                n_rows = len(bdict[text_col])
+                for i in range(n_rows):
+                    row = {c: bdict[c][i] for c in cols}
+                    yield (
+                        row.get(text_col),
+                        _extract_row_license(row, license_col, default_license),
+                        _extract_row_meta(row),
+                    )
+        finally:
+            close_fn = getattr(pf, "close", None)
+            if callable(close_fn):
+                close_fn()
     else:
         opener = gzip.open if lname.endswith(".gz") else open
         with opener(file_path, "rt", encoding="utf-8", errors="replace") as f:
@@ -517,6 +531,88 @@ def iter_input_rows(
                     _extract_row_license(row, license_col, default_license),
                     _extract_row_meta(row),
                 )
+
+
+def _derive_subseed(seed: int, tag: str) -> int:
+    digest = hashlib.sha256(f"{tag}:{seed}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def iter_interleaved_rows(
+    input_files: Sequence[Path],
+    *,
+    interleave: bool,
+    seed: int,
+    text_col: str,
+    license_col: str,
+    default_license: Optional[str],
+    malformed_counter: List[int],
+    max_open_all: int = INTERLEAVE_MAX_OPEN_ALL,
+    window_size: int = INTERLEAVE_WINDOW_SIZE,
+) -> Iterator[Tuple[Any, Any, Dict[str, Any]]]:
+    """Stream rows sequentially or via bounded round-robin interleaving across files.
+
+    When `interleave=True`:
+      - If `len(input_files) <= max_open_all` (default 64): open all files
+        simultaneously in deterministic sorted order and round-robin 1 row per file.
+      - If `len(input_files) > max_open_all`: deterministically shuffle the file
+        list with `--seed` and round-robin across bounded windows of `window_size`
+        (default 32) open files so file descriptors are NEVER exhausted.
+    All opened iterators are guaranteed to close cleanly on EOF, early break, or error.
+    """
+    if not interleave or len(input_files) <= 1:
+        for fpath in input_files:
+            it = iter_input_rows(
+                fpath,
+                text_col=text_col,
+                license_col=license_col,
+                default_license=default_license,
+                malformed_counter=malformed_counter,
+            )
+            try:
+                yield from it
+            finally:
+                it.close()
+        return
+
+    ordered_files = list(input_files)
+    if len(ordered_files) <= max_open_all:
+        windows = [ordered_files]
+    else:
+        file_rng = random.Random(_derive_subseed(seed, "core0-interleave-file-order"))
+        file_rng.shuffle(ordered_files)
+        w = max(1, int(window_size))
+        windows = [ordered_files[i : i + w] for i in range(0, len(ordered_files), w)]
+
+    for window in windows:
+        active: deque[Iterator[Tuple[Any, Any, Dict[str, Any]]]] = deque()
+        try:
+            for fpath in window:
+                active.append(
+                    iter_input_rows(
+                        fpath,
+                        text_col=text_col,
+                        license_col=license_col,
+                        default_license=default_license,
+                        malformed_counter=malformed_counter,
+                    )
+                )
+            while active:
+                it = active.popleft()
+                try:
+                    row = next(it)
+                except StopIteration:
+                    it.close()
+                    continue
+                active.append(it)
+                yield row
+        finally:
+            while active:
+                it = active.popleft()
+                try:
+                    it.close()
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -701,6 +797,9 @@ def pack_sidecar_shards(
     max_chars: int = 500_000,
     target_tokens: Optional[int] = None,
     allow_stranger_domain: bool = False,
+    interleave: bool = True,
+    shuffle_buffer: int = DEFAULT_SHUFFLE_BUFFER,
+    seed: int = DEFAULT_SEED,
     tokenizer_path: Path = DEFAULT_TOKENIZER_PATH,
     vault_sig_path: Path = DEFAULT_VAULT_SIG_PATH,
     firewall_override: Optional[SealedVaultFirewall] = None,
@@ -716,6 +815,8 @@ def pack_sidecar_shards(
         raise ValueError(f"Invalid char bounds: min_chars={min_chars}, max_chars={max_chars}")
     if target_tokens is not None and target_tokens <= 0:
         raise ValueError(f"--target-tokens must be > 0, got {target_tokens}")
+    if shuffle_buffer < 0:
+        raise ValueError(f"--shuffle-buffer must be >= 0, got {shuffle_buffer}")
 
     if default_license is not None:
         ok_def, _ = is_spdx_allowed(default_license, domain_kind)
@@ -768,16 +869,18 @@ def pack_sidecar_shards(
     accepted_docs = 0
     utf8_bytes = 0
 
-    batch_texts: List[str] = []
-    batch_is_val: List[bool] = []
+    shuffle_rng = random.Random(int(seed))
+    reservoir: List[Tuple[str, bool, int, Tuple[str, ...]]] = []
+    batch_items: List[Tuple[str, bool, int, Tuple[str, ...]]] = []
     reached_target = False
 
     def flush_encode_batch() -> bool:
-        nonlocal reached_target
-        if not batch_texts:
+        nonlocal reached_target, accepted_docs, utf8_bytes
+        if not batch_items:
             return False
-        encs = tok.encode_batch(batch_texts, add_special_tokens=False)
-        for enc, is_val in zip(encs, batch_is_val):
+        texts = [it[0] for it in batch_items]
+        encs = tok.encode_batch(texts, add_special_tokens=False)
+        for enc, (_, is_val, doc_nbytes, doc_lics) in zip(encs, batch_items):
             ids = enc.ids
             if not ids:
                 continue
@@ -786,6 +889,10 @@ def pack_sidecar_shards(
             if min_id < 0 or max_id >= CORE0_VOCAB_SIZE:
                 raise ValueError(f"Token ID out of uint16 range [0, 65535]: [{min_id}, {max_id}]")
             seq = [TOK_BOS] + ids + [TOK_EOS]
+            accepted_docs += 1
+            utf8_bytes += doc_nbytes
+            for lic_tag in doc_lics:
+                licenses_seen[lic_tag] += 1
             if is_val:
                 val_writer.add_doc_tokens(seq)
             else:
@@ -793,21 +900,40 @@ def pack_sidecar_shards(
                 if target_tokens is not None and train_writer.total_tokens >= target_tokens:
                     reached_target = True
                     break
-        batch_texts.clear()
-        batch_is_val.clear()
+        batch_items.clear()
         return reached_target
 
+    def emit_accepted(item: Tuple[str, bool, int, Tuple[str, ...]]) -> bool:
+        if shuffle_buffer == 0:
+            batch_items.append(item)
+            if len(batch_items) >= 256:
+                return flush_encode_batch()
+            return False
+        if len(reservoir) < shuffle_buffer:
+            reservoir.append(item)
+            return False
+        evict_idx = shuffle_rng.randrange(shuffle_buffer)
+        evicted = reservoir[evict_idx]
+        reservoir[evict_idx] = item
+        batch_items.append(evicted)
+        if len(batch_items) >= 256:
+            return flush_encode_batch()
+        return False
+
     try:
-        for fpath in input_files:
-            if reached_target:
-                break
-            for raw_text, raw_lic, meta in iter_input_rows(
-                fpath,
-                text_col=text_col,
-                license_col=license_col,
-                default_license=default_license,
-                malformed_counter=malformed_counter,
-            ):
+        row_stream = iter_interleaved_rows(
+            input_files,
+            interleave=bool(interleave),
+            seed=int(seed),
+            text_col=text_col,
+            license_col=license_col,
+            default_license=default_license,
+            malformed_counter=malformed_counter,
+        )
+        try:
+            for raw_text, raw_lic, meta in row_stream:
+                if reached_target:
+                    break
                 total_rows_seen += 1
                 if not isinstance(raw_text, str):
                     empty_text_rej += 1
@@ -862,16 +988,19 @@ def pack_sidecar_shards(
                 split_bucket = int.from_bytes(doc_digest[:4], "big") % 100
                 is_val = split_bucket == 0
 
-                accepted_docs += 1
-                utf8_bytes += len(doc_utf8)
-                for lic_tag in expanded_lics:
-                    licenses_seen[lic_tag] += 1
+                if emit_accepted((norm_text, is_val, len(doc_utf8), tuple(expanded_lics))):
+                    break
+        finally:
+            row_stream.close()
 
-                batch_texts.append(norm_text)
-                batch_is_val.append(is_val)
-                if len(batch_texts) >= 256:
+        if not reached_target and reservoir:
+            shuffle_rng.shuffle(reservoir)
+            for item in reservoir:
+                batch_items.append(item)
+                if len(batch_items) >= 256:
                     if flush_encode_batch():
                         break
+            reservoir.clear()
 
         if not reached_target:
             flush_encode_batch()
@@ -896,6 +1025,9 @@ def pack_sidecar_shards(
         "domain": domain,
         "domain_kind": domain_kind,
         "allow_stranger_domain": bool(allow_stranger_domain),
+        "interleave": bool(interleave),
+        "shuffle_buffer": int(shuffle_buffer),
+        "seed": int(seed),
         "tokenizer_sha256": tok_sha,
         "vault_signatures_sha256": vault_sha,
         "sealed_vault_overlap_rate": 0.0,
@@ -1190,7 +1322,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--domain-kind",
         choices=VALID_DOMAIN_KINDS,
         default=None,
-        help="SPDX license policy tier: 'coding' (strict OSS only) or 'stem'/'prose' (adds CC-BY/CC-BY-SA/PD/ODC-By).",
+        help=(
+            "SPDX license policy tier: 'coding' (strict permissive OSS code only), "
+            "'coding-mixed' (permissive OSS code + CC-BY/CC-BY-SA/ODC-By coding Q&A/docs), "
+            "or 'stem'/'prose' (permissive OSS + CC-BY/CC-BY-SA/PD/ODC-By)."
+        ),
     )
     p.add_argument("--text-col", default="text", help="Text column/field name (default: 'text').")
     p.add_argument("--license-col", default="license", help="License column/field name (default: 'license').")
@@ -1212,6 +1348,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Optional training token cap; stops cleanly once packed train tokens >= target.",
+    )
+    p.add_argument(
+        "--interleave",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Deterministically round-robin interleave rows across all discovered input files "
+            "(bounded to 32-file windows when >64 files). Default: --interleave (use --no-interleave to disable)."
+        ),
+    )
+    p.add_argument(
+        "--shuffle-buffer",
+        type=int,
+        default=DEFAULT_SHUFFLE_BUFFER,
+        help=(
+            f"Deterministic reservoir shuffle buffer size in accepted documents before sharding "
+            f"(default: {DEFAULT_SHUFFLE_BUFFER}; 0 disables)."
+        ),
+    )
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Deterministic PRNG seed for multi-file window ordering and reservoir shuffling (default: {DEFAULT_SEED}).",
     )
     p.add_argument(
         "--allow-stranger-domain",
@@ -1262,6 +1422,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_chars=args.max_chars,
         target_tokens=args.target_tokens,
         allow_stranger_domain=args.allow_stranger_domain,
+        interleave=args.interleave,
+        shuffle_buffer=args.shuffle_buffer,
+        seed=args.seed,
     )
     print(json.dumps(manifest, indent=2))
     return 0

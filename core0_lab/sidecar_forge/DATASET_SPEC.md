@@ -33,11 +33,14 @@ This specification is written to be **directly machine-actionable for an AI codi
 └── shard_manifest.json                 # Exact counts, rejections, SPDX tags, & SHA-256s
 ```
 
-### Mandatory Binary & Tokenization Invariants
+### Mandatory Binary, Mixing & Tokenization Invariants
 1. **Exact Core 0 `64K` Tokenizer:** `core0_lab/tokenizer_64k/core0_64k_tokenizer.json`  
    Pinned SHA-256: `1650bcd16d8ecf9c1705373b1e569c8c4d008b0ba06c3b8940175535fac1db6c` (`vocab_size = 65,536`).
 2. **Exact Document Framing:** Every accepted document `i` spans `tokens[offsets[i] : offsets[i+1]]`, starting with `TOK_BOS = 65472` (`<|bos|>`) and ending with `TOK_EOS = 65473` (`<|eos|>`). Documents are **never** split across shards.
-3. **Training Path Note:** Pass **`--shard-dir <output_dir>/train`** (the `train/` subdirectory!) to `core0_donor_run.sh` so `val/val_0000.u16` remains strictly held out for evaluation.
+3. **Automatic Uniform Mixing (`--interleave` + `--shuffle-buffer 50000`):**  
+   `pack_sidecar_shards.py` enables **deterministic multi-file round-robin interleaving** (`--interleave`, ON by default; opens all files simultaneously when `<= 64` files, or deterministically shuffles file order with `--seed 2026` and interleaves in bounded `32`-file windows when `> 64` files so file descriptors are never exhausted) **AND** a **deterministic reservoir shuffle buffer** (`--shuffle-buffer 50000`, `0` disables) on accepted documents before writing shards.  
+   You can stage separate per-language or per-source `.parquet` / `.jsonl.gz` files directly into `<raw_staging_dir>` — every `100M`-token `.u16` shard will automatically contain a uniform mix of all languages and sources (preventing MoE router collapse and catastrophic forgetting when `SidecarTokenStream` reads shards sequentially). `interleave`, `shuffle_buffer`, and `seed` are recorded in `shard_manifest.json`.
+4. **Training Path Note:** Pass **`--shard-dir <output_dir>/train`** (the `train/` subdirectory!) to `core0_donor_run.sh` so `val/val_0000.u16` remains strictly held out for evaluation.
 
 ---
 
@@ -45,11 +48,16 @@ This specification is written to be **directly machine-actionable for an AI codi
 
 `pack_sidecar_shards.py` enforces these allowlists per document and aborts or rejects any non-conforming row:
 
-### A. `--domain-kind coding` (Strict Permissive OSS Code ONLY)
+### A. `--domain-kind coding` (Strict Permissive OSS Source Code ONLY)
 - **Allowed:** `MIT`, `MIT-0`, `Apache-2.0`, `BSD-3-Clause`, `BSD-2-Clause`, `BSD-3-Clause-Clear`, `BSD-1-Clause`, `ISC`, `Unlicense`, `CC0-1.0`, `0BSD`, `Zlib`, `BSL-1.0`, `WTFPL`.
-- **Rejected:** `GPL*`, `AGPL*`, `LGPL*`, `CC-BY*` (do not mix CC-BY prose licenses into `--domain-kind coding`), `NC`, `ND`, `GFDL`, `SSPL`, `BSL-1.1`, `Elastic-2.0`, `NOASSERTION`, missing, or unknown.
+- **Rejected:** `GPL*`, `AGPL*`, `LGPL*`, `CC-BY*`, `CC-BY-SA*` (use `--domain-kind coding-mixed` if you include StackOverflow/CodeReview/docs Q&A), `NC`, `ND`, `GFDL`, `SSPL`, `BSL-1.1`, `Elastic-2.0`, `NOASSERTION`, missing, or unknown.
 
-### B. `--domain-kind stem` or `--domain-kind prose`
+### B. `--domain-kind coding-mixed` (Flagship Coding: Permissive OSS Code + Coding Q&A/Docs)
+- **Use for:** Flagship `--box coding-1.5b` builds that combine strictly permissive OSS source code with `CC-BY` / `CC-BY-SA` / `ODC-By` debugging Q&A, code reviews, PRs, issues, and technical docs (e.g., StackOverflow / CodeReview / Unix & Linux slices).
+- **Allowed:** All permissive OSS licenses in `coding` above **PLUS** `Public-Domain`, `CC0`, `CC-BY`, `CC-BY-4.0`, `CC-BY-3.0`, `CC-BY-SA`, `CC-BY-SA-4.0`, `CC-BY-SA-3.0`, `ODC-By`, `ODC-By-1.0` (and clean Creative Commons BY / BY-SA / Public Domain URLs).
+- **Rejected:** `GPL*`, `AGPL*`, `LGPL*`, `CC-BY-NC*`, `CC-BY-ND*`, `NonCommercial`, `NoDerivs`, `All Rights Reserved`, `Proprietary`, `GFDL`, `SSPL`, `BSL-1.1`, `Elastic-2.0`, `NOASSERTION`, missing, or unknown.
+
+### C. `--domain-kind stem` or `--domain-kind prose`
 - **Allowed:** All licenses in `coding` above **PLUS** `Public-Domain`, `CC0`, `CC-BY`, `CC-BY-4.0`, `CC-BY-3.0`, `CC-BY-SA`, `CC-BY-SA-4.0`, `CC-BY-SA-3.0`, `ODC-By`, `ODC-By-1.0` (and clean Creative Commons BY / BY-SA / Public Domain URLs).
 - **Rejected:** `GPL*`, `AGPL*`, `LGPL*`, `CC-BY-NC*`, `CC-BY-ND*`, `NonCommercial`, `NoDerivs`, `All Rights Reserved`, `Proprietary`, `GFDL`, `SSPL`, `BSL-1.1`, `Elastic-2.0`, `NOASSERTION`, missing, or unknown.
 
@@ -79,20 +87,40 @@ This specification is written to be **directly machine-actionable for an AI codi
 | `common-pile/libretexts_filtered` | Math, Physics, Chemistry, Engineering textbooks (auto-filters `bio.libretexts.org` & `med.libretexts.org`) | Per-row (`CC-BY-4.0` / `CC-BY-SA-4.0`) | `~10%` |
 | `common-pile/peS2o` | STEM non-biomed open-access papers (filter `oa_license` cleanly; quarantine drops Medicine/Biology) | Per-row `oa_license` (`CC-BY-4.0` / `CC0-1.0`) | `~5%` |
 
-### Recommended Coding Sources (`--domain coding --domain-kind coding`, target `5B–10B` tokens)
+### Recommended Coding Sources (`--box coding-1.5b`, target `5B–10B` tokens)
+
+> **Direct-Text HF Datasets Only:** Every source below provides **direct code/text columns** on HuggingFace (do **not** use blob-ID-only metadata indexes that require external Software Heritage S3 downloads).
+> Use **`--domain-kind coding-mixed`** when including `CC-BY-SA` StackOverflow/CodeReview Q&A alongside permissive source code, or **`--domain-kind coding`** for strictly pure `MIT`/`Apache-2.0`/`BSD-*`/`ISC`/`CC0-1.0` source code only.
 
 | HuggingFace Dataset | Subset / Filter Notes | Verified SPDX License | Suggested Mix Share |
 |---|---|---|---|
-| `common-pile/stackv2_edu_filtered` | High-educational-score Python, Rust, C++, C, TypeScript, JavaScript, Go, Shell, SQL (filter `detected_licenses` strictly permissive; quarantine drops Verilog/VHDL) | Per-row (`MIT` / `Apache-2.0` / `BSD-*` / `ISC` / `CC0-1.0`) | `~75%` |
-| `bigcode/the-stack-smol-xl` | Permissive-filtered code slices (`max_stars_repo_licenses` checked per row; exclude Verilog/VHDL) | Per-row permissive OSS | `~15%` |
-| `bigcode/the-stack-v2-dedup` *(or curated permissive repos)* | Permissive-only repositories (Python/Rust/C++/TS/Go/SQL/Shell, no minified/generated blobs, no GPL/AGPL/LGPL) | Per-row permissive OSS | `~10%` |
+| `common-pile/stackv2_edu_filtered` | Direct text, educational-score filtered source code across Python, C/C++, TypeScript/JS, Rust, Go, SQL, Bash/Shell (strictly permissive `MIT`/`Apache-2.0`/`BSD-*`/`ISC`/`CC0-1.0`; quarantine drops Verilog/VHDL) | Per-row (`MIT` / `Apache-2.0` / `BSD-*` / `ISC` / `CC0-1.0`) | `~55%` |
+| `bigcode/starcoderdata` & `bigcode/the-stack-smol-xl` | Direct text, per-language permissive slices (check per-row license column strictly permissive; exclude Verilog/VHDL and generated/minified blobs) | Per-row permissive OSS (`MIT` / `Apache-2.0` / `BSD-*` / `ISC` / `CC0-1.0`) | `~25%` |
+| `common-pile/github_archive` + `common-pile/stackexchange_filtered` | Debugging threads, PRs, issues, tests, code reviews, and coding Q&A (`StackOverflow`, `CodeReview`, `Unix & Linux` slices; quarantine drops `bio_med` & RTL) | Per-row (`MIT` / `Apache-2.0` / `CC-BY-4.0` / `CC-BY-SA-3.0` / `CC-BY-SA-4.0` — use `--domain-kind coding-mixed`) | `~20%` |
+
+### Target Programming Language & Content Mix Table (`--box coding-1.5b`)
+
+Stage each language/source slice into its own `.parquet` or `.jsonl.gz` file(s) inside `<raw_staging_dir>` according to these target shares — `pack_sidecar_shards.py` will automatically round-robin interleave and reservoir-shuffle (`--shuffle-buffer 50000`) them uniformly across every `100M`-token `.u16` shard:
+
+| Category | Language / Content Slice | Target Share | Filtering & Formatting Guidance |
+|---|---|---:|---|
+| **Clean Source Code (`~80%`)** | **Python** | `~25%` | Complete modules, tests, & docstrings; strictly permissive OSS licenses |
+| | **C / C++** | `~15%` | Headers + implementations, systems/numeric/algorithm code; drop auto-generated bindings |
+| | **TypeScript / JavaScript** | `~15%` | Clean TS/JS source & tests; drop minified bundles (`avg line > 200` chars) & `node_modules`/vendored code |
+| | **Rust** | `~12%` | Complete `.rs` crates/modules/tests; drop `Cargo.lock` & generated bindings |
+| | **Go** | `~6%` | Clean `.go` packages & `*_test.go`; drop `vendor/` trees & `go.sum` |
+| | **SQL / Bash / Shell** | `~7%` | Clean SQL schemas/queries, POSIX/Bash scripts, Makefiles/CMake |
+| | *Config / Markup Cap* | **`< 3%` cap** | Strictly cap HTML, CSS, JSON, YAML below `3%` total; **drop** all lockfiles (`package-lock.json`, `Cargo.lock`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`), minified JS/CSS, vendored, & generated blobs |
+| **Debugging, Q&A, PRs, Issues & Tests (`~20%`)** | **StackOverflow / CodeReview / Unix & Linux / GitHub PRs & Issues** | `~20%` | Real bug fixes, unit tests, code reviews, root-cause debugging, and technical explanations (`--domain-kind coding-mixed` when `CC-BY-SA` slices are included) |
+
+- **File-Path Header Guidance:** When repository relative paths are available during staging, prepend a clean lightweight comment header such as `# File: <relpath>\n` (Python/Shell/YAML) or `// File: <relpath>\n` (C/C++/Rust/TS/JS/Go) to each source file so the sidecar learns cross-file module and repository structure.
 
 ### Quality & Boilerplate Pre-Filtering Guidelines
 Before or during staging into raw `.jsonl.gz` / `.parquet` files for `pack_sidecar_shards.py`:
-- Drop auto-generated lockfiles (`package-lock.json`, `Cargo.lock`, `yarn.lock`), minified JS/CSS (average line length `> 200` chars or single line `> 2,000` chars), raw CSV/base64 dumps, and boilerplate license-header-only files.
+- Drop auto-generated lockfiles (`package-lock.json`, `Cargo.lock`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`), minified JS/CSS (average line length `> 200` chars or single line `> 2,000` chars), vendored trees, raw CSV/base64 dumps, and boilerplate license-header-only files.
 - Keep complete documents intact (whole math proofs, full problem + solution threads, complete source files with docstrings/tests).
 - Normalize into clean `.jsonl`, `.jsonl.gz`, or `.parquet` files with consistent `text` and `license` columns (and optional `language`, `url`, `site`, `path`, `s2fieldsofstudy` metadata columns so quarantine metadata checks work at maximum fidelity).
-- `pack_sidecar_shards.py` enforces `--min-chars 128`, `--max-chars 500000`, exact SHA-256 deduplication, strict SPDX gating, stranger quarantine, and 0.0% Sealed-Vault decontamination automatically.
+- `pack_sidecar_shards.py` enforces `--min-chars 128`, `--max-chars 500000`, exact SHA-256 deduplication, strict SPDX gating, stranger quarantine, `0.0%` Sealed-Vault decontamination, bounded round-robin multi-file interleaving (`--interleave`, ON by default), and deterministic reservoir shuffling (`--shuffle-buffer 50000`, `--seed 2026`) automatically.
 
 ---
 
@@ -112,7 +140,7 @@ python3 -c "import numpy, pyarrow, zstandard, tokenizers; print('PACKER_DEPS_OK'
 *(If running inside Docker, `Dockerfile.cuda3090` includes `numpy`, `pyarrow`, `zstandard`, `tokenizers`, `huggingface_hub`, and `datasets`. Always pass `--ulimit core=0:0`.)*
 
 ### Step 2 — Stage Raw Permissive Sources Locally
-Download/filter permissive slices into a staging folder (e.g., `/data/raw_stem/` with `text` + `license` columns in `.parquet` or `.jsonl.gz`). Stream or process slice-by-slice and delete raw downloads after packing & verifying if disk space is tight.
+Download/filter permissive slices into a staging folder (e.g., `/data/raw_stem/` or `/data/raw_coding/` with `text` + `license` columns in per-language/per-source `.parquet` or `.jsonl.gz` files). You do **not** need to pre-shuffle across files manually — `pack_sidecar_shards.py` automatically round-robin interleaves all staged files (`--interleave`, ON by default) and applies a `50,000`-document deterministic reservoir shuffle (`--shuffle-buffer 50000`, `--seed 2026`) so every `100M`-token `.u16` shard contains a uniform mix. Stream or process slice-by-slice and delete raw downloads after packing & verifying if disk space is tight.
 
 ### Step 3 — Pack into Verified Core 0 `uint16` Shards
 Example for a **STEM (`5B–10B` tokens)** dataset:
@@ -125,11 +153,29 @@ python3 core0_lab/sidecar_forge/pack_sidecar_shards.py \
     --text-col text \
     --license-col license \
     --shard-tokens 100000000 \
+    --shuffle-buffer 50000 \
+    --seed 2026 \
     --min-chars 128 \
     --max-chars 500000 \
     --target-tokens 5000000000
 ```
-*(For a uniform-license source like `HuggingFaceTB/finemath`, you may pass `--default-license ODC-By-1.0`. For a coding dataset, use `--domain coding --domain-kind coding`.)*
+Example for a **Flagship Coding (`5B–10B` tokens)** dataset combining permissive source code + `CC-BY-SA` StackOverflow/CodeReview Q&A:
+```bash
+python3 core0_lab/sidecar_forge/pack_sidecar_shards.py \
+    --input /data/raw_coding \
+    --output-dir /data/shards/coding_5b \
+    --domain coding \
+    --domain-kind coding-mixed \
+    --text-col text \
+    --license-col license \
+    --shard-tokens 100000000 \
+    --shuffle-buffer 50000 \
+    --seed 2026 \
+    --min-chars 128 \
+    --max-chars 500000 \
+    --target-tokens 5000000000
+```
+*(For a uniform-license source like `HuggingFaceTB/finemath`, you may pass `--default-license ODC-By-1.0`. For pure `MIT`/`Apache-2.0`/`BSD-*` source code without `CC-BY-SA` Q&A, use `--domain-kind coding`. Interleaving is enabled by default; pass `--no-interleave` or `--shuffle-buffer 0` only for specialized debugging.)*
 
 ### Step 4 — Cryptographic & `SidecarTokenStream` Audit (`--verify-only`)
 ```bash
