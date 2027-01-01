@@ -4,10 +4,12 @@
 #
 # Supports:
 #   - Box #1: --box coding-1.5b
-#       Flagship 1.5B-A100M Coding MoE sidecar + 2x16d Tier-2 Engram on 4x RTX 3090
+#       Flagship 1.5B-A100M Coding MoE sidecar + 2x16d Tier-2 Engram on 4x RTX 3090 (2x8 schedule)
 #   - Box #1B: --box stem-1.5b
-#       Flagship 1.5B-A100M STEM MoE sidecar + 2x16d Tier-2 Engram on 4x RTX 3090
-#   - Box #2: --box lang-228m --lang <python|rust|cpp|typescript|sql|german|stem|math|physics|prose-en|chat>
+#       Flagship 1.5B-A100M STEM MoE sidecar + 2x16d Tier-2 Engram on 4x RTX 3090 (2x8 schedule)
+#   - Box #1C: --box coding-228m
+#       Mobile-size 228M-A28M Coding MoE sidecar + 2x16d Tier-2 Engram (controlled 2x8 schedule)
+#   - Box #2: --box lang-228m --lang <python|rust|cpp|typescript|sql|coding|german|portuguese|stem|math|physics|prose-en|chat>
 #       Per-language/domain 228M-A28M MoE sidecar + 2x16d Tier-2 Engram factory
 #   - Bring-up: --smoke-test
 #       5-minute verification check (NCCL, VRAM < 20 GiB, 0 NaNs, atomic save/resume, tok/s)
@@ -57,7 +59,7 @@ STOP_TIMEOUT="300"
 DRY_RUN="0"
 EXTRA_ARGS=()
 
-ALLOWED_LANGS=("python" "rust" "cpp" "typescript" "sql" "german" "portuguese" "stem" "math" "physics" "prose-en" "chat")
+ALLOWED_LANGS=("python" "rust" "cpp" "typescript" "sql" "coding" "german" "portuguese" "stem" "math" "physics" "prose-en" "chat")
 
 usage() {
     cat <<'EOF'
@@ -67,12 +69,13 @@ Usage:
   core0_donor_run.sh status [--container-name NAME]
 
 Box Modes:
-  --box coding-1.5b            Box #1:  Flagship 1.5B-A100M Coding sidecar (64E top-4, d_ff=896)
-  --box stem-1.5b              Box #1B: Flagship 1.5B-A100M STEM sidecar (64E top-4, d_ff=896)
+  --box coding-1.5b            Box #1:  Flagship 1.5B-A100M Coding sidecar (64E top-4, d_ff=896; 2x8 schedule)
+  --box stem-1.5b              Box #1B: Flagship 1.5B-A100M STEM sidecar (64E top-4, d_ff=896; 2x8 schedule)
+  --box coding-228m            Box #1C: Mobile-size 228M-A28M Coding sidecar (16E top-2, d_ff=512; controlled 2x8 schedule)
   --box lang-228m              Box #2:  Per-language/domain 228M-A28M sidecar factory (16E top-2, d_ff=512)
   --lang LANG                  Language/domain for --box lang-228m:
-                               python | rust | cpp | typescript | sql | german | stem |
-                               math | physics | prose-en | chat (default: python)
+                               python | rust | cpp | typescript | sql | coding | german |
+                               portuguese | stem | math | physics | prose-en | chat (default: python)
   --smoke-test                 5-min bring-up test (NCCL, VRAM < 20 GiB, 0 NaNs, save/resume, tok/s)
 
 Hardware & Schedule Options:
@@ -317,8 +320,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Validate box & language
-if [[ "${BOX}" != "coding-1.5b" && "${BOX}" != "stem-1.5b" && "${BOX}" != "lang-228m" ]]; then
-    echo "[core0_donor] ERROR: --box must be 'coding-1.5b', 'stem-1.5b', or 'lang-228m', got '${BOX}'" >&2
+if [[ "${BOX}" != "coding-1.5b" && "${BOX}" != "stem-1.5b" && "${BOX}" != "coding-228m" && "${BOX}" != "lang-228m" ]]; then
+    echo "[core0_donor] ERROR: --box must be 'coding-1.5b', 'stem-1.5b', 'coding-228m', or 'lang-228m', got '${BOX}'" >&2
     exit 2
 fi
 
@@ -337,6 +340,9 @@ if [[ "${BOX}" == "lang-228m" ]]; then
 fi
 
 # Resolve preset, pack name, and default container name
+# Controlled scaling invariant: coding-1.5b and coding-228m share the exact 2x8
+# (micro_batch_size=2, grad_accum_steps=8) schedule so per-optimizer-update
+# domain vs. Core0-Neg-Anchor microbatch composition is 100% identical across scales.
 if [[ "${BOX}" == "coding-1.5b" ]]; then
     PRESET="1_5b_a100m"
     PACK_NAME="coding_1_5b"
@@ -345,6 +351,11 @@ if [[ "${BOX}" == "coding-1.5b" ]]; then
 elif [[ "${BOX}" == "stem-1.5b" ]]; then
     PRESET="1_5b_a100m"
     PACK_NAME="stem_1_5b"
+    DEFAULT_MICRO_BS="2"
+    DEFAULT_GRAD_ACCUM="8"
+elif [[ "${BOX}" == "coding-228m" ]]; then
+    PRESET="228m_a28m"
+    PACK_NAME="coding_228m"
     DEFAULT_MICRO_BS="2"
     DEFAULT_GRAD_ACCUM="8"
 else

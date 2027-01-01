@@ -33,6 +33,7 @@ import argparse
 import json
 import math
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -73,6 +74,7 @@ from core0_lab.sidecar_forge.train_sidecar_pack import (
     build_arg_parser,
     detect_hardware_backend,
     run_sidecar_training,
+    step_neg_anchor_flags,
     upload_pack_to_hf,
 )
 
@@ -665,11 +667,15 @@ def test_atomic_save_resume_and_donor_script() -> None:
         assert res_dl["train_summary"]["stop_reason"] == "deadline"
         assert (tmp_p / "deadline" / "latest" / "trainer_state.pt").is_file()
 
-        # Verify core0_donor_run.sh --dry-run for Box #1, Box #1B (stem-1.5b), Box #2, --smoke-test, and ROCm
+        # Verify core0_donor_run.sh syntax (`bash -n`) and --dry-run for Box #1, #1B, #1C, #2, --smoke-test, and ROCm
         script = Path(__file__).resolve().parent / "core0_donor_run.sh"
+        subprocess.run(["bash", "-n", str(script)], check=True)
         for extra in (
             ["start", "--box", "coding-1.5b", "--backend", "cuda", "--gpus", "4", "--until-hhmm", "07:00", "--dry-run"],
             ["start", "--box", "stem-1.5b", "--backend", "cuda", "--gpus", "4", "--until-hhmm", "07:00", "--dry-run"],
+            ["start", "--box", "coding-228m", "--backend", "cuda", "--gpus", "4", "--until-hhmm", "07:00", "--dry-run"],
+            ["start", "--box", "lang-228m", "--lang", "coding", "--backend", "cuda", "--gpus", "4", "--dry-run"],
+            ["start", "--box", "lang-228m", "--lang", "portuguese", "--backend", "cuda", "--gpus", "4", "--dry-run"],
             ["start", "--box", "lang-228m", "--lang", "rust", "--backend", "cuda", "--gpus", "4", "--dry-run"],
             ["start", "--box", "lang-228m", "--lang", "prose-en", "--backend", "cuda", "--gpus", "4", "--dry-run"],
             ["start", "--box", "lang-228m", "--lang", "math", "--backend", "cuda", "--gpus", "4", "--dry-run"],
@@ -687,6 +693,15 @@ def test_atomic_save_resume_and_donor_script() -> None:
             if "--box" in extra and extra[extra.index("--box") + 1] == "stem-1.5b":
                 assert "--preset 1_5b_a100m" in norm_out
                 assert "--pack-name stem_1_5b" in norm_out
+            if "--box" in extra and extra[extra.index("--box") + 1] == "coding-228m":
+                assert "--preset 228m_a28m" in norm_out
+                assert "--pack-name coding_228m" in norm_out
+                assert "--micro-batch-size 2" in norm_out
+                assert "--grad-accum-steps 8" in norm_out
+            if "--lang" in extra and extra[extra.index("--lang") + 1] == "coding":
+                assert "--pack-name lang_coding_228m" in norm_out
+            if "--lang" in extra and extra[extra.index("--lang") + 1] == "portuguese":
+                assert "--pack-name lang_portuguese_228m" in norm_out
             if "--lang" in extra and extra[extra.index("--lang") + 1] == "prose-en":
                 assert "--pack-name lang_prose_en_228m" in norm_out
             if "--backend" in extra and extra[extra.index("--backend") + 1] == "cuda":
@@ -697,6 +712,135 @@ def test_atomic_save_resume_and_donor_script() -> None:
                 assert "/dev/kfd" in proc.stdout
 
     print("  Atomic save/resume, .omnipack export, Muon, deadline exit, & donor script dry-runs: PASS")
+
+
+# ---------------------------------------------------------------------------
+# 6A. Controlled Scaling Schedule Parity (`coding-1.5b` vs `coding-228m`)
+# ---------------------------------------------------------------------------
+
+
+def test_coding_controlled_scaling_schedule_parity() -> None:
+    _banner("6A. Verifying coding-1.5b vs coding-228m controlled 2x8 schedule & per-update Neg-Anchor parity...")
+    script = Path(__file__).resolve().parent / "core0_donor_run.sh"
+
+    # 1. Shell syntax validation (`bash -n`) and usage() sync check
+    subprocess.run(["bash", "-n", str(script)], check=True)
+    help_proc = subprocess.run([str(script), "--help"], capture_output=True, text=True, check=True)
+    assert "--box coding-228m" in help_proc.stdout
+    assert "coding" in help_proc.stdout
+    assert "portuguese" in help_proc.stdout
+
+    def _extract_train_flags(box_name: str) -> Dict[str, str]:
+        proc = subprocess.run(
+            [str(script), "start", "--box", box_name, "--backend", "cuda", "--gpus", "4", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cmd_lines = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("docker ")]
+        assert len(cmd_lines) == 1, f"Expected 1 docker command line for {box_name}, got:\n{proc.stdout}"
+        docker_tokens = shlex.split(cmd_lines[0])
+        inner_script = docker_tokens[-1]
+        assert "exec " in inner_script
+        inner_tokens = shlex.split(inner_script.split("exec ", 1)[1])
+        out: Dict[str, str] = {}
+        for flag in ("--preset", "--pack-name", "--micro-batch-size", "--grad-accum-steps"):
+            idx = inner_tokens.index(flag)
+            out[flag] = inner_tokens[idx + 1]
+        return out
+
+    flags_1_5b = _extract_train_flags("coding-1.5b")
+    flags_228m = _extract_train_flags("coding-228m")
+
+    assert flags_1_5b["--preset"] == "1_5b_a100m"
+    assert flags_1_5b["--pack-name"] == "coding_1_5b"
+    assert flags_228m["--preset"] == "228m_a28m"
+    assert flags_228m["--pack-name"] == "coding_228m"
+
+    # Controlled scaling invariant: exact 2x8 microbatch/grad_accum parity
+    assert int(flags_1_5b["--micro-batch-size"]) == 2
+    assert int(flags_228m["--micro-batch-size"]) == 2
+    assert int(flags_1_5b["--grad-accum-steps"]) == 8
+    assert int(flags_228m["--grad-accum-steps"]) == 8
+
+    # Verify identical per-update Neg-Anchor composition across optimizer steps
+    grad_accum = int(flags_1_5b["--grad-accum-steps"])
+    micro_bs = int(flags_1_5b["--micro-batch-size"])
+    for step_idx in range(1, 17):
+        f_big = step_neg_anchor_flags(step_idx, int(flags_1_5b["--grad-accum-steps"]), 0.30)
+        f_small = step_neg_anchor_flags(step_idx, int(flags_228m["--grad-accum-steps"]), 0.30)
+        assert f_big == f_small and len(f_big) == 8
+
+    # Run two short CPU trainer runs with the extracted 2x8 schedule and verify exact per-update
+    # domain_tokens, neg_anchor_tokens, and replay_ratio match across both runs & metrics logs!
+    parser = build_arg_parser()
+    with tempfile.TemporaryDirectory(prefix="sidecar_schedule_parity_") as tmp:
+        tmp_p = Path(tmp)
+        runs: Dict[str, List[Dict[str, object]]] = {}
+        summaries: Dict[str, Dict[str, object]] = {}
+        for tag, flags in (("coding_1_5b", flags_1_5b), ("coding_228m", flags_228m)):
+            out_dir = tmp_p / tag
+            res = run_sidecar_training(
+                parser.parse_args([
+                    "--preset", "tiny_cpu_test",
+                    "--pack-name", flags["--pack-name"],
+                    "--output-dir", str(out_dir),
+                    "--seq-len", "32",
+                    "--micro-batch-size", flags["--micro-batch-size"],
+                    "--grad-accum-steps", flags["--grad-accum-steps"],
+                    "--max-steps", "3",
+                    "--warmup-steps", "1",
+                    "--neg-anchor-ratio", "0.30",
+                    "--force-cpu",
+                    "--no-zero1",
+                    "--allow-synthetic",
+                    "--seed", "2026",
+                    "--log-every", "1",
+                ])
+            )
+            summaries[tag] = res["train_summary"]
+            metrics_file = out_dir / "train_metrics.jsonl"
+            assert metrics_file.is_file(), f"Missing {metrics_file}"
+            rows = [json.loads(ln) for ln in metrics_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            assert len(rows) == 3
+            runs[tag] = rows
+
+        assert runs["coding_1_5b"] and runs["coding_228m"]
+        toks_per_mb = micro_bs * 32
+        toks_per_step = toks_per_mb * grad_accum
+        for step_idx, (r_big, r_small) in enumerate(zip(runs["coding_1_5b"], runs["coding_228m"]), start=1):
+            exp_flags = step_neg_anchor_flags(step_idx, grad_accum, 0.30)
+            exp_neg = sum(1 for x in exp_flags if x) * toks_per_mb
+            exp_dom = toks_per_step - exp_neg
+            exp_ratio = round(float(exp_neg) / float(toks_per_step), 6)
+            for rec in (r_big, r_small):
+                assert rec["step"] == step_idx
+                assert rec["micro_batch_size"] == 2
+                assert rec["grad_accum_steps"] == 8
+                assert rec["domain_tokens"] == exp_dom
+                assert rec["neg_anchor_tokens"] == exp_neg
+                assert rec["replay_ratio"] == exp_ratio
+            assert (r_big["domain_tokens"], r_big["neg_anchor_tokens"], r_big["replay_ratio"]) == (
+                r_small["domain_tokens"],
+                r_small["neg_anchor_tokens"],
+                r_small["replay_ratio"],
+            )
+
+        for key in (
+            "micro_batch_size",
+            "grad_accum_steps",
+            "domain_tokens",
+            "neg_anchor_tokens",
+            "replay_ratio",
+            "total_domain_tokens",
+            "total_neg_anchor_tokens",
+            "cumulative_replay_ratio",
+        ):
+            assert summaries["coding_1_5b"][key] == summaries["coding_228m"][key], (
+                f"Summary mismatch on {key}: {summaries['coding_1_5b'][key]} vs {summaries['coding_228m'][key]}"
+            )
+
+    print("  coding-1.5b vs coding-228m controlled 2x8 schedule & per-update Neg-Anchor parity: PASS")
 
 
 # ---------------------------------------------------------------------------
@@ -1265,6 +1409,7 @@ def main() -> int:
     test_mount_calibration_and_chunked_kl()
     test_hardware_backend_detection()
     test_atomic_save_resume_and_donor_script()
+    test_coding_controlled_scaling_schedule_parity()
     test_pack_sidecar_shards()
     print("\nALL SINGLE-RANK CPU SIDECAR FORGE TESTS PASSED!", flush=True)
     return 0

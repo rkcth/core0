@@ -2,6 +2,7 @@
 
 *Status: Open Request for Feedback (`2027-01-01`, pre-Phase-2 `5B → 20B` freeze) · License: `Apache-2.0`*
 *Independent Adversarial Audits: [Gemini Carbon High](15_CARBON_ADVERSARIAL_3CORE_ABI_AUDIT.md) · [Amazon Ergo 1.0](15_ERGO_ADVERSARIAL_3CORE_ABI_AUDIT.md)*
+*Collaborator Review & Feedback: Ricardo (`@rdamico84`) & Greppy*
 *Related: [Sidecar Dataset Spec](sidecar_forge/DATASET_SPEC.md) · [Prose, Chat, Portuguese & Kid-Safe Conditioning Hunt](sidecar_forge/PROSE_CHAT_DATASET_HUNT.md)*
 
 ---
@@ -78,7 +79,57 @@ These five changes are small to implement now, cost almost nothing in compute, a
 
 ---
 
-## 4. Empirical Silicon Proof Before Phase 2 (`Gate R-Loop` at `5.0B` — `~3h`, `$0`)
+## 4. `Perception Core` Contract Hardening: 3-Way Perceptual Memory, `SpatialFeatureBuffer` Metadata & Closed-Loop 3D Benchmark
+
+*Incorporating architecture and evaluation catches from collaborator review by **Ricardo (`@rdamico84`)** & **Greppy**.*
+
+### 4.1 Three-Way Perceptual Memory Decomposition & Independent Internal Versioning
+
+Collapsing visual/spatial memory into a single retrieval index mixes three fundamentally incompatible invariance requirements. `Perception Core` explicitly decomposes internal perceptual memory into **three distinct layers**, all encapsulated behind the frozen **`Core0 Bus ABI v1`** wire boundary (`Layer-2 <lat_slot>` carriers + `SpatialFeatureBuffer` sideband):
+
+| Memory Layer | Primary Role | Required Invariance / Sensitivity | Backing Mechanism |
+|---|---|---|---|
+| **1. Semantic Perceptual Memory** | Class/concept/icon/material recognition (*"a Phillips screw"*, *"bevel icon"*, *"brushed aluminum"*) | **Pose-, viewpoint-, lighting-, and background-invariant** | `RDM-Lite` (`0 B` persistent VRAM RAM/SSD IVF-PQ ANN) + 1D Zipfian RAM Engrams for deduplicated speech & cropped UI icons |
+| **2. Instance Perceptual Memory** | Re-identifying a *specific* entity, user asset, or UI target across sessions and views | **Viewpoint- and occlusion-tolerant**, while **preserving fine instance identity** (separating *this* bolt/object from visually similar siblings) | Instance-level visual/geometric descriptors & tracked entity signatures |
+| **3. Episodic Spatial Memory** | Short-horizon 3D world state, object permanence, and causal action-effect tracking | **Pose-sensitive, timestamped, and coordinate-grounded** (tracks exact 3D pose & continuity of **two visually identical objects** across camera-angle changes and temporary occlusion) | Coordinate-grounded spatial scene state with explicit validity windows and uncertainty propagation |
+
+- **Independent Versioning Behind `Bus ABI v1`:** Because `Core 0` and all Domain Sidecars consume only canonical `Layer-2 <lat_slot>` vectors and typed `SpatialFeatureBuffer` payloads, the internal perceptual memory architecture (`Semantic / Instance / Episodic Spatial` indices, embeddings, and scene-graph schemas) is **independently versioned** (`PerceptionMemory v1 → v2 → ...`) without breaking `Core0 Bus ABI v1`, `Core 0`, `Reasoning Core`, or any existing Domain Sidecar.
+
+### 4.2 Explicit `SpatialFeatureBuffer` Metadata Contract
+
+Bare 2D/3D coordinate arrays silently break across multi-camera views, window resizes, occlusions, and stale UI frames. Every `SpatialFeatureBuffer` sideband payload emitted by `Perception Core` MUST carry an explicit metadata header:
+
+| Field | Contract & Purpose |
+|---|---|
+| `coordinate_frame_id` | Canonical frame identifier (e.g., `screen_px`, `window:<id>`, `camera:<id>`, `world_metric`, `object:<track_id>`) preventing silent 2D↔3D or multi-camera frame conflation. |
+| `timestamp_ns` | Monotonic nanosecond capture/observation timestamp for strict causal ordering, multi-sensor alignment, and stale-observation rejection. |
+| `camera_calibration_ref` | Immutable reference/hash to camera intrinsics (`K`, distortion) and extrinsics (`R\|t`) valid for this buffer (or explicit `none` for native 2D screen-space buffers). |
+| `uncertainty` | Calibrated per-feature / per-pose uncertainty (covariance, pixel/metric std-dev, or confidence interval) signaling `Core 0` / `Reasoning Core` when to issue `<zoom>` or re-observe rather than hallucinating precision. |
+| `validity_interval` | Explicit `[t_start_ns, t_end_ns]` (or TTL horizon) during which the spatial observation remains valid before requiring refresh — directly preventing stale-pose and stale-UI action errors. |
+| `provenance` | Structured lineage identifying the capture source, producing `Perception Core` + internal perceptual-memory version, applied coordinate transforms, and whether the state is directly observed vs. propagated through occlusion. |
+
+### 4.3 Ricardo & Greppy's Adversarial 3D Closed-Loop Verification Benchmark
+
+*Proposed by **Ricardo (`@rdamico84`) & Greppy*** as the mandatory Stage `C6` acceptance gate for `Perception Core` + `GUI-Control` + `Core 0` closed-loop embodiment (replacing toy open-loop static VQA):
+
+- **End-to-End Closed-Loop Task:**
+  1. **Voice command** specifying an action on one of **two visually identical objects** in a 3D scene (disambiguated strictly by spatial/episodic context, never by texture/color).
+  2. **2D GUI operation** executed by the agent (e.g., viewport selection/transform/confirmation in a 3D CAD/Blender-style GUI) to perform the requested change.
+  3. **Cross-view verification under a 2nd camera angle + temporary occlusion**, requiring object permanence, explicit `SpatialFeatureBuffer` frame/calibration grounding, and causal world-state verification.
+- **Privileged Ground-Truth Harness vs. Strictly Blind Agent:**
+  - The **evaluation harness** holds privileged simulator/application ground truth (exact 3D world poses, true instance IDs, camera extrinsics, command acceptance/rejection, and revert injection).
+  - The **agent under test is strictly blind** to harness state: it observes only raw audio, 2D screen/camera frames, and standard GUI affordances, and must detect failure or ambiguity and report/recover honestly.
+- **5 Mandatory Adversarial Negative Controls (Zero Shortcut Passing):**
+  1. **Click succeeds, app rejects:** The 2D GUI click lands cleanly on the intended control, but the application silently rejects/ignores the command (zero 3D state change).
+  2. **Camera moves, object stationary:** The camera orbits/pans so 2D screen projections shift sharply while both 3D objects remain completely stationary in world coordinates.
+  3. **Wrong identical object moves:** The visually identical *distractor* object moves to the target pose while the commanded instance remains unmoved.
+  4. **Moved, then reverted:** The targeted object transiently moves to the goal pose (including during/before occlusion) and is then reverted back to its initial pose prior to final observation.
+  5. **Stale UI feedback:** The 2D GUI status indicator or inspector panel reports stale "success" / outdated coordinates that contradict the actual 3D camera observation.
+- **Pass Bar:** The blind agent must succeed across positive trials (2nd camera angle + temporary occlusion) **and** reliably reject/flag/recover on all **5 negative controls**.
+
+---
+
+## 5. Empirical Silicon Proof Before Phase 2 (`Gate R-Loop` at `5.0B` — `~3h`, `$0`)
 
 As soon as our live `2× R9700` Phase-1 run hits **`5.0B` tokens** (currently past `3.4B` at `27.6K tok/s`, `0` retries, `0` NaNs — ETA tomorrow morning `2027-01-02`), we run a disposable `~250M`-token A/B test (`Gate R-Loop`) comparing **`Arm 0` (fixed `R = 2`)** vs **`Arm B` (Committed Final-Loop KV + Loop-Phase `AdaRMSNorm` + stochastic `R ∈ {1, 2, 4, 8, 16}` + lifecycle taps)**:
 
@@ -88,7 +139,7 @@ As soon as our live `2× R9700` Phase-1 run hits **`5.0B` tokens** (currently pa
 
 ---
 
-## 5. Questions for Collaborator Review (`@rdamico84` & Community)
+## 6. Questions for Collaborator Review (`@rdamico84` & Community)
 
 1. **Variable `R = 1..16` & Sidecar Training (`4× RTX 3090`):** With **once-per-token lifecycle taps** (`Post-Prelude`, `r=0 Mid-Core`, `Final-Loop Core Exit`, `Late Coda`), training a Coding Sidecar on `4× 3090` stays the exact same cost and speed — does running occasional randomized `R ∈ {1, 2, 4, 8}` during sidecar training look clean on your `4× 3090` rig?
 2. **Portuguese (`prose-pt-228m`) + Overlapping Age/Grade Kid-Safe Conditioning:** See [PROSE_CHAT_DATASET_HUNT.md](sidecar_forge/PROSE_CHAT_DATASET_HUNT.md) (§6 & §7) — we live-verified 9 ungated permissive Brazilian Portuguese (`pt-BR`) corpora plus developer-authored overlapping age-band `<|system|>` conditioning + `core0-guard-forge` kid-safe vectors (`α = 0` stays 100% uncensored; `+α` enables family/kid mode). Any `pt-BR` children's / educational / literary sources we should add?

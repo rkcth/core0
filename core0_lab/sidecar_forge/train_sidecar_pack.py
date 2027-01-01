@@ -1160,9 +1160,12 @@ def load_sidecar_atomic_checkpoint(
     if r_state.get("python_rng_state") is not None:
         random.setstate(r_state["python_rng_state"])
 
+    tel = ck.get("telemetry") or {}
     return {
         "global_step": int(ck["global_step"]),
         "total_tokens": int(ck["total_tokens"]),
+        "total_domain_tokens": int(tel.get("total_domain_tokens", 0)),
+        "total_neg_anchor_tokens": int(tel.get("total_neg_anchor_tokens", 0)),
         "qat_active": bool(ck.get("qat_active", False)),
     }
 
@@ -1382,6 +1385,19 @@ def upload_pack_to_hf(
 # ---------------------------------------------------------------------------
 
 
+def step_neg_anchor_flags(step_idx: int, grad_accum: int, neg_anchor_ratio: float) -> List[bool]:
+    """Deterministic per-microbatch domain (False) vs Core0-Neg-Anchor (True) schedule.
+
+    For a 1-indexed optimizer update ``step_idx``, returns ``grad_accum`` booleans
+    determining which microbatches sample from Core0-Neg-Anchor vs. the domain stream.
+    Keeping ``(micro_batch_size, grad_accum_steps, neg_anchor_ratio)`` identical across
+    controlled scaling runs guarantees 100% identical per-update sample composition.
+    """
+    neg_thresh = int(round(float(neg_anchor_ratio) * 100.0))
+    base = (int(step_idx) - 1) * int(grad_accum)
+    return [(((base + mb) * 37) % 100) < neg_thresh for mb in range(int(grad_accum))]
+
+
 def _sync_bool_flag_max(flag: bool, device: torch.device, world_size: int, pg: Optional[object]) -> bool:
     if world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
         return bool(flag)
@@ -1539,6 +1555,8 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
 
         global_step = 0
         total_tokens = 0
+        total_domain_tokens = 0
+        total_neg_anchor_tokens = 0
         qat_active = False
 
         if args.resume and (latest_dir / "trainer_state.pt").is_file():
@@ -1559,6 +1577,8 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
             )
             global_step = resumed["global_step"]
             total_tokens = resumed["total_tokens"]
+            total_domain_tokens = resumed.get("total_domain_tokens", 0)
+            total_neg_anchor_tokens = resumed.get("total_neg_anchor_tokens", 0)
             qat_active = resumed["qat_active"]
             if rank == 0:
                 print(
@@ -1568,10 +1588,12 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
                 )
 
         if rank == 0:
+            output_dir.mkdir(parents=True, exist_ok=True)
             print(
                 f"[sidecar_forge] Pack={args.pack_name} preset={pack_cfg.name} "
                 f"params={param_summary['total_params']:,} active={param_summary['active_total_params']:,} "
                 f"backend={hw.backend}({hw.arch}) world_size={world_size} zero1={is_zero1} "
+                f"micro_bs={micro_bs} grad_accum={grad_accum} seq_len={seq_len} "
                 f"vram_cap={hw.vram_ceiling_gib}GiB tier2={'on' if tier2_engram else 'off'}",
                 flush=True,
             )
@@ -1583,6 +1605,12 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
         last_save_wall = time.monotonic()
         train_t0 = time.perf_counter()
         tokens_this_run = 0
+        domain_tokens_this_run = 0
+        neg_anchor_tokens_this_run = 0
+        last_step_domain_tokens = 0
+        last_step_neg_anchor_tokens = 0
+        last_step_replay_ratio = 0.0
+        metrics_jsonl_path = output_dir / "train_metrics.jsonl"
         nan_count = 0
         last_domain_loss = 0.0
         last_neg_kl = 0.0
@@ -1641,11 +1669,12 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
             neg_kl_sum = 0.0
             neg_cnt = 0
             step_tokens_local = 0
+            step_domain_tokens_local = 0
+            step_neg_anchor_tokens_local = 0
 
-            neg_thresh = int(round(float(args.neg_anchor_ratio) * 100.0))
-            for mb in range(grad_accum):
-                # Deterministic 70/30 domain vs Core0-Neg-Anchor replay schedule
-                is_neg = (((step_idx - 1) * grad_accum + mb) * 37) % 100 < neg_thresh
+            # Deterministic 70/30 domain vs Core0-Neg-Anchor replay schedule
+            mb_neg_flags = step_neg_anchor_flags(step_idx, grad_accum, float(args.neg_anchor_ratio))
+            for is_neg in mb_neg_flags:
                 batch = neg_stream.next_batch(micro_bs) if is_neg else domain_stream.next_batch(micro_bs)
                 tok_ids = batch["token_ids"].to(device=device, dtype=torch.int64, non_blocking=True)
                 targets = batch["targets"].to(device=device, dtype=torch.int64, non_blocking=True)
@@ -1692,7 +1721,12 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
                         dom_cnt += 1
 
                 (loss / float(grad_accum)).backward()
-                step_tokens_local += int(tok_ids.numel())
+                n_mb_toks = int(tok_ids.numel())
+                step_tokens_local += n_mb_toks
+                if is_neg:
+                    step_neg_anchor_tokens_local += n_mb_toks
+                else:
+                    step_domain_tokens_local += n_mb_toks
 
             grads_ok = sync_sidecar_gradients_ddp(sidecar, world_size=world_size)
             if not grads_ok:
@@ -1742,18 +1776,59 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
                 raise RuntimeError(mem_err_msg or f"[sidecar_forge] Peer rank violated GPU memory guard at step={step_idx}")
             global_step = step_idx
             step_toks_global = step_tokens_local * world_size
+            step_domain_tokens_global = step_domain_tokens_local * world_size
+            step_neg_anchor_tokens_global = step_neg_anchor_tokens_local * world_size
+            step_replay_ratio = (
+                float(step_neg_anchor_tokens_global) / float(step_toks_global)
+                if step_toks_global > 0
+                else 0.0
+            )
             total_tokens += step_toks_global
+            total_domain_tokens += step_domain_tokens_global
+            total_neg_anchor_tokens += step_neg_anchor_tokens_global
             tokens_this_run += step_toks_global
+            domain_tokens_this_run += step_domain_tokens_global
+            neg_anchor_tokens_this_run += step_neg_anchor_tokens_global
+            last_step_domain_tokens = step_domain_tokens_global
+            last_step_neg_anchor_tokens = step_neg_anchor_tokens_global
+            last_step_replay_ratio = step_replay_ratio
             if dom_cnt > 0:
                 last_domain_loss = dom_loss_sum / dom_cnt
             if neg_cnt > 0:
                 last_neg_kl = neg_kl_sum / neg_cnt
+
+            if rank == 0:
+                step_metric_rec = {
+                    "step": global_step,
+                    "micro_batch_size": micro_bs,
+                    "grad_accum_steps": grad_accum,
+                    "seq_len": seq_len,
+                    "world_size": world_size,
+                    "domain_tokens": step_domain_tokens_global,
+                    "neg_anchor_tokens": step_neg_anchor_tokens_global,
+                    "replay_ratio": round(step_replay_ratio, 6),
+                    "total_tokens": total_tokens,
+                    "total_domain_tokens": total_domain_tokens,
+                    "total_neg_anchor_tokens": total_neg_anchor_tokens,
+                    "cumulative_replay_ratio": round(
+                        float(total_neg_anchor_tokens) / float(total_tokens) if total_tokens > 0 else 0.0,
+                        6,
+                    ),
+                    "dom_loss": round(last_domain_loss, 6),
+                    "neg_kl": round(last_neg_kl, 6),
+                    "lr": cur_lr,
+                    "qat_active": qat_active,
+                }
+                with open(metrics_jsonl_path, "a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(step_metric_rec, sort_keys=True) + "\n")
 
             if rank == 0 and (global_step % max(1, int(args.log_every)) == 0 or global_step == max_steps):
                 dt = max(1e-6, time.perf_counter() - train_t0)
                 tok_s = tokens_this_run / dt
                 print(
                     f"[sidecar_forge] step={global_step}/{max_steps} tok={total_tokens:,} "
+                    f"domain_tokens={step_domain_tokens_global:,} neg_anchor_tokens={step_neg_anchor_tokens_global:,} "
+                    f"replay_ratio={step_replay_ratio:.4f} "
                     f"dom_loss={last_domain_loss:.4f} neg_kl={last_neg_kl:.5f} lr={cur_lr:.2e} "
                     f"tok/s={tok_s:,.0f} vram={mem_tel['peak_reserved_gib']:.2f}GiB qat={qat_active}",
                     flush=True,
@@ -1781,7 +1856,20 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
                     device=device,
                     rank=rank,
                     world_size=world_size,
-                    telemetry={"last_domain_loss": last_domain_loss, "last_neg_kl": last_neg_kl, **mem_tel},
+                    telemetry={
+                        "last_domain_loss": last_domain_loss,
+                        "last_neg_kl": last_neg_kl,
+                        "domain_tokens": last_step_domain_tokens,
+                        "neg_anchor_tokens": last_step_neg_anchor_tokens,
+                        "replay_ratio": round(last_step_replay_ratio, 6),
+                        "total_domain_tokens": total_domain_tokens,
+                        "total_neg_anchor_tokens": total_neg_anchor_tokens,
+                        "cumulative_replay_ratio": round(
+                            float(total_neg_anchor_tokens) / float(total_tokens) if total_tokens > 0 else 0.0,
+                            6,
+                        ),
+                        **mem_tel,
+                    },
                 )
                 last_save_wall = time.monotonic()
 
@@ -1796,13 +1884,31 @@ def run_sidecar_training(args: argparse.Namespace) -> Dict[str, Any]:
         final_mem = check_gpu_memory_guard(hw, device, context="final")
 
         # Always flush final atomic checkpoint on exit (zero-loss SIGTERM / deadline / completion!)
+        cumulative_replay_ratio = (
+            float(total_neg_anchor_tokens) / float(total_tokens) if total_tokens > 0 else 0.0
+        )
+        run_replay_ratio = (
+            float(neg_anchor_tokens_this_run) / float(tokens_this_run) if tokens_this_run > 0 else 0.0
+        )
         train_summary = {
             "pack_name": args.pack_name,
             "preset": pack_cfg.name,
             "stop_reason": stop_reason,
             "global_step": global_step,
+            "micro_batch_size": micro_bs,
+            "grad_accum_steps": grad_accum,
+            "seq_len": seq_len,
             "total_tokens": total_tokens,
             "tokens_this_run": tokens_this_run,
+            "domain_tokens": last_step_domain_tokens,
+            "neg_anchor_tokens": last_step_neg_anchor_tokens,
+            "replay_ratio": round(last_step_replay_ratio, 6),
+            "total_domain_tokens": total_domain_tokens,
+            "total_neg_anchor_tokens": total_neg_anchor_tokens,
+            "cumulative_replay_ratio": round(cumulative_replay_ratio, 6),
+            "domain_tokens_this_run": domain_tokens_this_run,
+            "neg_anchor_tokens_this_run": neg_anchor_tokens_this_run,
+            "run_replay_ratio": round(run_replay_ratio, 6),
             "elapsed_sec": round(elapsed, 3),
             "tok_per_sec": tok_per_sec,
             "last_domain_loss": round(last_domain_loss, 6),
