@@ -61,6 +61,37 @@ TOK_LANE_CLOSE: int = 65_507
 TOK_RESERVED_START: int = 65_508
 TOK_RESERVED_END: int = 65_535
 
+# Phase-2 Bus ABI v1 semantic assignments within 65_508..65_535 (tokenizer JSON frozen!)
+TOK_LAT_BOS: int = 65_508      # <|reserved_0|> -> <lat_bos>
+TOK_LAT_SLOT: int = 65_509     # <|reserved_1|> -> <lat_slot>
+TOK_LAT_ROW_SEP: int = 65_510  # <|reserved_2|> -> <lat_row_sep>
+TOK_LAT_EOS: int = 65_511      # <|reserved_3|> -> <lat_eos>
+TOK_LAT_NULL: int = 65_512     # <|reserved_4|> -> <lat_null>
+TOK_EXT_START: int = 65_513    # <|reserved_5|> .. <|reserved_27|> -> <ext_05> .. <ext_27>
+TOK_EXT_END: int = 65_535
+
+PHASE2_RESERVED_ALIAS_MAP: Dict[str, int] = {
+    "<lat_bos>": TOK_LAT_BOS,
+    "<lat_slot>": TOK_LAT_SLOT,
+    "<lat_row_sep>": TOK_LAT_ROW_SEP,
+    "<lat_eos>": TOK_LAT_EOS,
+    "<lat_null>": TOK_LAT_NULL,
+    **{f"<ext_{k:02d}>": TOK_RESERVED_START + k for k in range(5, 28)},
+}
+
+# Phase-2 Bus ABI v1 Latent Carrier Protocol slots (within 65_508..65_535; Carbon Audit 15 Claim 1)
+TOK_LAT_BOS: int = 65_508
+TOK_LAT_SLOT: int = 65_509
+TOK_LAT_ROW_SEP: int = 65_510
+TOK_LAT_EOS: int = 65_511
+
+LATENT_CARRIER_TOKEN_MAP: Dict[str, int] = {
+    "<lat_bos>": TOK_LAT_BOS,
+    "<lat_slot>": TOK_LAT_SLOT,
+    "<lat_row_sep>": TOK_LAT_ROW_SEP,
+    "<lat_eos>": TOK_LAT_EOS,
+}
+
 CONTROL_TOKEN_MAP: Dict[str, int] = {
     "<|bos|>": TOK_BOS,
     "<|eos|>": TOK_EOS,

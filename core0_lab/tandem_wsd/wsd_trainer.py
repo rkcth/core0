@@ -779,6 +779,39 @@ def build_decay_param_groups(
     return groups
 
 
+def build_decay_param_groups_named(
+    named_params: Sequence[Tuple[str, nn.Parameter]],
+    weight_decay: float,
+    *,
+    no_decay_embed_and_norms: bool = True,
+) -> List[Dict[str, Any]]:
+    """Build AdamW param groups keeping ``embed_tokens``, RMSNorm/AdaRMSNorm, biases, and 1D at ``wd=0.0``."""
+    decay: List[nn.Parameter] = []
+    nodecay: List[nn.Parameter] = []
+    for name, p in named_params:
+        if not p.requires_grad:
+            continue
+        lname = name.lower()
+        if no_decay_embed_and_norms and (
+            p.ndim < 2
+            or "embed_tokens" in lname
+            or "norm" in lname
+            or "adarms" in lname
+            or "bias" in lname
+        ):
+            nodecay.append(p)
+        elif p.ndim >= 2 and "norm" not in lname and "adarms" not in lname and "bias" not in lname:
+            decay.append(p)
+        else:
+            nodecay.append(p)
+    groups: List[Dict[str, Any]] = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": float(weight_decay)})
+    if nodecay:
+        groups.append({"params": nodecay, "weight_decay": 0.0})
+    return groups
+
+
 def decoupled_clip_grad_norms(
     trunk: Core0LoopedTrunk,
     sidecars: Dict[str, BusV31SidecarWrapper],
@@ -1508,8 +1541,18 @@ class TandemWSDTrainer:
                 ce_loss_total += float(ce.detach().float().item()) / accum_denom
 
                 if cast_warm_on and self.cast_router is not None:
+                    if plan.is_universal_core:
+                        raw_mean, raw_counts, _, _ = self.cast_router.pool_user_turns_raw(
+                            h0, turn_ids, is_user_prompt, bos_or_sys_mask=bos_mask
+                        )
+                        self.cast_router.update_mu_dev_ema(
+                            raw_mean,
+                            valid_mask=(raw_counts > 0),
+                            sync_ddp=self.sync_ddp,
+                            process_group=self.process_group,
+                        )
                     h_hat, counts, _, _ = self.cast_router.pool_user_turns_causal(
-                        h0, turn_ids, is_user_prompt
+                        h0, turn_ids, is_user_prompt, bos_or_sys_mask=bos_mask
                     )
                     if plan.pillar in starter_names:
                         p_idx = starter_names.index(plan.pillar)
@@ -1677,8 +1720,18 @@ class TandemWSDTrainer:
                 ce_loss_total += float(ce.detach().float().item()) / accum_denom
 
                 if cast_warm_on and self.cast_router is not None:
+                    if plan.is_universal_core:
+                        raw_mean, raw_counts, _, _ = self.cast_router.pool_user_turns_raw(
+                            h0, turn_ids, is_user_prompt, bos_or_sys_mask=bos_mask
+                        )
+                        self.cast_router.update_mu_dev_ema(
+                            raw_mean,
+                            valid_mask=(raw_counts > 0),
+                            sync_ddp=self.sync_ddp,
+                            process_group=self.process_group,
+                        )
                     h_hat, counts, _, _ = self.cast_router.pool_user_turns_causal(
-                        h0, turn_ids, is_user_prompt
+                        h0, turn_ids, is_user_prompt, bos_or_sys_mask=bos_mask
                     )
                     if plan.pillar in starter_names:
                         p_idx = starter_names.index(plan.pillar)

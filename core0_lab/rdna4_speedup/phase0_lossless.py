@@ -79,6 +79,7 @@ from core0_lab.pack_forge.trunk_backbone import (
     TransformerBlock,
     TrunkConfig,
     _apply_rope,
+    _committed_kv_gqa_attention,
 )
 
 # ---------------------------------------------------------------------------
@@ -1425,8 +1426,54 @@ class FusedGroupedQueryAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         shared_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        *,
+        attn_mask: Optional[torch.Tensor] = None,
+        committed_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         bsz, seq_len, _ = x.shape
+
+        if kv_cache is not None:
+            qkv = self.w_qkv(x)
+            q_raw, k_raw, v_raw = qkv.split((self.q_dim, self.kv_dim, self.kv_dim), dim=-1)
+            q = q_raw.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k_curr = k_raw.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            v_curr = v_raw.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            q = _apply_rope(self.q_norm(q), cos.to(q.dtype), sin.to(q.dtype))
+            k_curr = _apply_rope(self.k_norm(k_curr), cos.to(k_curr.dtype), sin.to(k_curr.dtype))
+            k_past, v_past = kv_cache
+            k_all = torch.cat((k_past, k_curr), dim=2) if k_past.shape[2] > 0 else k_curr
+            v_all = torch.cat((v_past, v_curr), dim=2) if v_past.shape[2] > 0 else v_curr
+            attn = F.scaled_dot_product_attention(
+                q,
+                k_all.to(q.dtype),
+                v_all.to(q.dtype),
+                attn_mask=attn_mask,
+                is_causal=False,
+                enable_gqa=(self.num_groups > 1),
+            )
+            attn = attn.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_dim)
+            return self.w_o(attn), (k_curr, v_curr)
+
+        if committed_kv is not None:
+            qkv = self.w_qkv(x)
+            q_raw, k_raw, v_raw = qkv.split((self.q_dim, self.kv_dim, self.kv_dim), dim=-1)
+            q = q_raw.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k_curr = k_raw.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            v_curr = v_raw.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            q = _apply_rope(self.q_norm(q), cos.to(q.dtype), sin.to(q.dtype))
+            k_curr = _apply_rope(self.k_norm(k_curr), cos.to(k_curr.dtype), sin.to(k_curr.dtype))
+            attn = _committed_kv_gqa_attention(
+                q,
+                k_curr,
+                v_curr,
+                committed_kv[0],
+                committed_kv[1],
+                doc_ids=doc_ids,
+            )
+            attn = attn.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_dim)
+            return self.w_o(attn), (k_curr, v_curr)
 
         if shared_kv is not None:
             # Zero-copy contiguous row-major Q-slice: skips K & V GEMMs completely on Loop 1!
@@ -1444,13 +1491,23 @@ class FusedGroupedQueryAttention(nn.Module):
             k = _apply_rope(self.k_norm(k), cos.to(k.dtype), sin.to(k.dtype))
 
         kv_out = (k, v)
-        attn = F.scaled_dot_product_attention(
-            q,
-            k.to(q.dtype),
-            v.to(q.dtype),
-            is_causal=True,
-            enable_gqa=(self.num_groups > 1),
-        )
+        if attn_mask is not None:
+            attn = F.scaled_dot_product_attention(
+                q,
+                k.to(q.dtype),
+                v.to(q.dtype),
+                attn_mask=attn_mask,
+                is_causal=False,
+                enable_gqa=(self.num_groups > 1),
+            )
+        else:
+            attn = F.scaled_dot_product_attention(
+                q,
+                k.to(q.dtype),
+                v.to(q.dtype),
+                is_causal=True,
+                enable_gqa=(self.num_groups > 1),
+            )
         attn = attn.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_dim)
         return self.w_o(attn), kv_out
 
@@ -2567,6 +2624,8 @@ class HeadParallelArmF3Engram(nn.Module):
         self,
         canon_ids: torch.Tensor,
         valid_token_mask: Optional[torch.Tensor] = None,
+        *,
+        segment_ids: Optional[torch.Tensor] = None,
     ) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
         bsz, seq_len = canon_ids.shape
         device = canon_ids.device
@@ -2581,7 +2640,10 @@ class HeadParallelArmF3Engram(nn.Module):
             valid = torch.zeros((bsz, seq_len), dtype=torch.bool, device=device)
             if seq_len > offset:
                 out[:, offset:] = canon_ids[:, :-offset]
-                valid[:, offset:] = v0[:, :-offset] & v0[:, offset:]
+                v_pair = v0[:, :-offset] & v0[:, offset:]
+                if segment_ids is not None:
+                    v_pair = v_pair & (segment_ids[:, :-offset] == segment_ids[:, offset:])
+                valid[:, offset:] = v_pair
             return out, valid
 
         t0 = canon_ids
@@ -2615,6 +2677,9 @@ class HeadParallelArmF3Engram(nn.Module):
         out_dtype: torch.dtype = torch.float32,
         return_raw: bool = False,
         validate_bounds: bool = True,
+        eod_token_id: Optional[int] = None,
+        lat_slot_token_id: Optional[int] = None,
+        lat_slot_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Head-parallel forward with static-shape ``dist.all_to_all_single`` (2.62 MB @ B=8, S=2048)."""
         if token_ids.ndim != 2:
@@ -2622,10 +2687,36 @@ class HeadParallelArmF3Engram(nn.Module):
         if update_bloom is None:
             update_bloom = self.training
 
+        eff_lat_mask: Optional[torch.Tensor] = None
+        if lat_slot_mask is not None:
+            eff_lat_mask = lat_slot_mask.to(device=token_ids.device, dtype=torch.bool)
+        if lat_slot_token_id is not None:
+            tok_lat = token_ids == int(lat_slot_token_id)
+            eff_lat_mask = tok_lat if eff_lat_mask is None else (eff_lat_mask | tok_lat)
+
+        eff_valid = valid_mask
+        if eff_lat_mask is not None:
+            not_lat = ~eff_lat_mask
+            eff_valid = not_lat if eff_valid is None else (eff_valid & not_lat)
+
         bsz, seq_len = token_ids.shape
         all_tokens, all_valid = self._gather_tokens_all_ranks(
-            token_ids, valid_mask, validate_bounds=validate_bounds
+            token_ids, eff_valid, validate_bounds=validate_bounds
         )
+        all_lat_mask: Optional[torch.Tensor] = None
+        if eff_lat_mask is not None:
+            if self.world_size > 1:
+                send_lm = eff_lat_mask.to(device=token_ids.device, dtype=torch.uint8).contiguous()
+                gathered_lm = [torch.empty_like(send_lm) for _ in range(self.world_size)]
+                dist.all_gather(gathered_lm, send_lm, group=self.process_group)
+                all_lat_mask = torch.cat(gathered_lm, dim=0).to(torch.bool)
+            else:
+                all_lat_mask = eff_lat_mask
+
+        segment_ids = MultiHeadEngramTable._build_ngram_segment_ids(
+            all_tokens, eod_token_id=eod_token_id, lat_slot_mask=all_lat_mask
+        )
+
         canon_ids = canonicalize_token_ids(
             all_tokens,
             self.canon_lut_i64,
@@ -2634,7 +2725,9 @@ class HeadParallelArmF3Engram(nn.Module):
         )
 
         # 1. Local owned n-gram heads
-        order_keys = self._extract_local_order_keys(canon_ids, valid_token_mask=all_valid)
+        order_keys = self._extract_local_order_keys(
+            canon_ids, valid_token_mask=all_valid, segment_ids=segment_ids
+        )
         keys_list: List[torch.Tensor] = []
         admitted_list: List[torch.Tensor] = []
         for name in self.local_order_names:

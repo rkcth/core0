@@ -398,6 +398,18 @@ def input_bus_backward_ramp(h_in: torch.Tensor, beta: float) -> torch.Tensor:
     return h_in.detach() + beta_f * (h_in - h_in.detach())
 
 
+def unit_rms_norm_no_affine(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Parameter-free unit-RMS projection ``x / sqrt(mean(x^2) + eps)`` (Bus ABI v1).
+
+    Mandated by Carbon Audit 15 (Claims 2 & 4) so sidecar routers and W_down/W_gate/W_up
+    inputs remain completely invariant to trunk residual RMS growth across R = 1..16
+    and future trunk depth upgrades.
+    """
+    x_f32 = x.float()
+    inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    return (x_f32 * inv_rms).to(x.dtype)
+
+
 def bus_rms_clamp(
     h_in: torch.Tensor,
     delta: torch.Tensor,
@@ -423,6 +435,114 @@ def bus_rms_clamp(
     cap = float(tau) * h_rms
     scale = cap * torch.rsqrt(d_rms_sq + cap.pow(2))
     return (d_f32 * scale).to(delta.dtype)
+
+
+def energy_conserving_bus_mix(
+    h_trunk: torch.Tensor,
+    deltas: Sequence[torch.Tensor],
+    weights: Optional[Sequence[float | torch.Tensor]] = None,
+    *,
+    tau_max: float = 0.65,
+    eps: float = 1e-6,
+    zero_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Single Global FP32 Energy-Conserving Bus Mixer with Trunk-RMS Restoration.
+
+    Implements Carbon Audit 15 Claim 3 (P0-4 fix):
+      1. Aggregates all active writer deltas in FP32:
+           ``delta_raw = sum_p w_p * delta_p``
+      2. Applies ONE single global ``BusRMSClamp(h_trunk, delta_raw, tau_max)``.
+      3. Optional ``zero_mask`` hard-zeros ``<bos>`` / system-header deltas.
+      4. Restores exact trunk RMS energy:
+           ``h' = (||h_trunk||_RMS / ||h_trunk + delta_clamped||_RMS) * (h_trunk + delta_clamped)``
+
+    Guarantees:
+      - Exact identity ``h' == h_trunk`` when all deltas are zero.
+      - ``||h'||_RMS == ||h_trunk||_RMS`` regardless of whether 1 or 4+ modules write
+        simultaneously, eliminating compound ``0.773^4`` attention-sink attenuation!
+    """
+    if not deltas:
+        return h_trunk
+    if weights is not None and len(weights) != len(deltas):
+        raise ValueError(f"weights length ({len(weights)}) != deltas length ({len(deltas)})")
+
+    h_f32 = h_trunk.float()
+    delta_raw = torch.zeros_like(h_f32)
+    for idx, d in enumerate(deltas):
+        d_f32 = d.to(device=h_f32.device, dtype=torch.float32)
+        if weights is not None:
+            w = weights[idx]
+            if isinstance(w, torch.Tensor):
+                w_f32 = w.to(device=h_f32.device, dtype=torch.float32)
+                if w_f32.ndim == d_f32.ndim - 1:
+                    w_f32 = w_f32.unsqueeze(-1)
+                d_f32 = d_f32 * w_f32
+            else:
+                d_f32 = d_f32 * float(w)
+        delta_raw = delta_raw + d_f32
+
+    if zero_mask is not None:
+        m = zero_mask.to(device=h_f32.device, dtype=torch.bool)
+        if m.ndim == h_f32.ndim - 1:
+            m = m.unsqueeze(-1)
+        delta_raw = torch.where(m, torch.zeros_like(delta_raw), delta_raw)
+
+    delta_clamped = bus_rms_clamp(h_f32, delta_raw, tau=float(tau_max), eps=eps)
+    if zero_mask is not None:
+        m = zero_mask.to(device=h_f32.device, dtype=torch.bool)
+        if m.ndim == h_f32.ndim - 1:
+            m = m.unsqueeze(-1)
+        delta_clamped = torch.where(m, torch.zeros_like(delta_clamped), delta_clamped)
+
+    h_sum = h_f32 + delta_clamped
+    h_rms = torch.sqrt(h_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    sum_rms = torch.sqrt(h_sum.pow(2).mean(dim=-1, keepdim=True) + eps)
+    # Restore exact trunk RMS whenever delta is non-zero; preserve exact h_trunk at delta == 0.
+    is_zero_delta = delta_clamped.pow(2).mean(dim=-1, keepdim=True) == 0.0
+    h_restored = h_sum * (h_rms / sum_rms)
+    h_out = torch.where(is_zero_delta, h_f32, h_restored)
+    return h_out.to(h_trunk.dtype)
+
+
+class GlobalEnergyConservingBusMixer(nn.Module):
+    """Stateful helper wrapping ``energy_conserving_bus_mix`` with per-socket tau limits."""
+
+    def __init__(
+        self,
+        *,
+        tau_core: float = 0.50,
+        tau_coda: float = 0.65,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        if tau_core <= 0.0 or tau_coda <= 0.0:
+            raise ValueError("tau_core and tau_coda must be > 0")
+        self.tau_core = float(tau_core)
+        self.tau_coda = float(tau_coda)
+        self.eps = float(eps)
+
+    def tau_for_socket(self, socket_name: str) -> float:
+        if "coda" in socket_name:
+            return self.tau_coda
+        return self.tau_core
+
+    def mix_deltas(
+        self,
+        socket_name: str,
+        h_trunk: torch.Tensor,
+        deltas: Sequence[torch.Tensor],
+        weights: Optional[Sequence[float | torch.Tensor]] = None,
+        *,
+        zero_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return energy_conserving_bus_mix(
+            h_trunk,
+            deltas,
+            weights=weights,
+            tau_max=self.tau_for_socket(socket_name),
+            eps=self.eps,
+            zero_mask=zero_mask,
+        )
 
 
 def build_bos_and_system_header_mask(
@@ -621,6 +741,8 @@ class BusV31Config:
     enforce_bos_sys_zero_mask: bool = True
     # P0-1: Static pre-allocated MoE dispatch index workspace
     static_dispatch_max_tokens: int = 8_192
+    # Phase-2 Bus ABI v1 (Carbon Audit 15 Claim 2 & Claim 4): parameter-free unit RMS tap reads
+    use_unit_rms_tap_read: bool = False
 
     def __post_init__(self) -> None:
         if self.warmup_active_steps <= 0:
@@ -830,7 +952,7 @@ class BusV31SidecarWrapper(nn.Module):
     ) -> Tuple[torch.Tensor, RoutingDecision]:
         """Exact single-sort ReZeroMoELayer forward using pre-allocated static index workspace."""
         bsz, seq_len, hidden = h_bus.shape
-        x_norm = layer.norm(h_bus)
+        x_norm = unit_rms_norm_no_affine(h_bus) if self.bus_config.use_unit_rms_tap_read else layer.norm(h_bus)
 
         # Always save/restore layer.last_expert_load around _compute_routing so
         # compute_socket_delta can record ONLY non-<bos>/system active tokens (Carbon P1-2)!
@@ -1375,12 +1497,21 @@ class StaggeredEphemeralScheduler:
 
 
 class CausalTurnCastRouter(nn.Module):
-    """Carbon P0-7 Causal User-Turn K=8 Spherical EMA CAST Router.
+    """Carbon P0-7 Causal User-Turn K=8 Spherical EMA CAST Router (Gate E4a hardened).
 
     Key invariants:
       - Pools ``h0.detach()`` strictly over ``is_user_prompt == True`` tokens per
         ``turn_id`` via ``scatter_add_`` (100% causal: zero assistant-token leakage,
         bit-identical to C++ turn-prefill routing!).
+      - Gate E4a anisotropy fix: maintains a calibrated/EMA Universal-Core mean vector
+        ``mu_dev`` (``[H]``) + ``has_mu_dev`` bool buffer and subtracts ``mu_dev`` from
+        pooled ``h0`` BEFORE L2-normalization whenever ``has_mu_dev`` is True (both
+        during prototype updates and live routing!), collapsing Layer-0 anisotropy cones.
+      - Gate E4a continuation-window fix: when a document continuation window/turn has
+        zero ``is_user_prompt`` tokens (``counts == 0``), carries previous turn weights
+        (if provided via ``prev_weights``) OR falls back cleanly to the causal turn
+        prefix (``rel_pos < min(continuation_prefix_len, S)``, default 64) rather than
+        dropping routing weights to zero.
       - Represents each pack by ``K = 8`` L2-normalized spherical EMA sub-prototypes
         (updated via ``update_prototypes_ema``, zero routing gradient into ``prelude_0``).
       - Applies calibrated negative-anchor thresholds ``tau_p`` and null/abstinence
@@ -1400,6 +1531,9 @@ class CausalTurnCastRouter(nn.Module):
         tau_slack: float = 0.10,
         eps: float = 1e-6,
         anchor_buffer_size: int = 512,
+        mu_dev_ema_decay: float = 0.99,
+        continuation_prefix_len: int = 64,
+        continuation_prefix_fallback: bool = True,
     ) -> None:
         super().__init__()
         if num_packs < 1:
@@ -1410,17 +1544,24 @@ class CausalTurnCastRouter(nn.Module):
             raise ValueError(f"top_k must be 1 or 2, got {top_k}")
         if not (0.0 < ema_decay < 1.0):
             raise ValueError(f"ema_decay must be in (0, 1), got {ema_decay}")
+        if not (0.0 < mu_dev_ema_decay < 1.0):
+            raise ValueError(f"mu_dev_ema_decay must be in (0, 1), got {mu_dev_ema_decay}")
         if tau_slack <= 0.0:
             raise ValueError(f"tau_slack must be > 0, got {tau_slack}")
+        if continuation_prefix_len < 0:
+            raise ValueError(f"continuation_prefix_len must be >= 0, got {continuation_prefix_len}")
 
         self.hidden_size = int(hidden_size)
         self.num_packs = int(num_packs)
         self.num_sub_prototypes = int(num_sub_prototypes)
         self.top_k = min(int(top_k), self.num_packs)
         self.ema_decay = float(ema_decay)
+        self.mu_dev_ema_decay = float(mu_dev_ema_decay)
         self.tau_slack = float(tau_slack)
         self.eps = float(eps)
         self.anchor_buffer_size = max(16, int(anchor_buffer_size))
+        self.continuation_prefix_len = int(continuation_prefix_len)
+        self.continuation_prefix_fallback = bool(continuation_prefix_fallback)
 
         # Strictly FP32 non-grad buffers (never receives backprop from trunk or sidecar!)
         init_p = F.normalize(torch.randn(num_packs, num_sub_prototypes, hidden_size), dim=-1)
@@ -1429,6 +1570,9 @@ class CausalTurnCastRouter(nn.Module):
         self.register_buffer(
             "proto_seeded", torch.zeros((num_packs, num_sub_prototypes), dtype=torch.bool)
         )
+        # Gate E4a anisotropy fix: Universal-Core Layer-0 mean vector (zeros -> legacy compatible!)
+        self.register_buffer("mu_dev", torch.zeros((hidden_size,), dtype=torch.float32))
+        self.register_buffer("has_mu_dev", torch.zeros((), dtype=torch.bool))
         # Checkpointed Universal Core negative-anchor ring buffer for auto-calibrating tau_p (P0-7)
         self.register_buffer(
             "universal_anchor_buf",
@@ -1436,6 +1580,43 @@ class CausalTurnCastRouter(nn.Module):
         )
         self.register_buffer("universal_anchor_count", torch.zeros((), dtype=torch.int64))
         self.register_buffer("universal_anchor_cursor", torch.zeros((), dtype=torch.int64))
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        """Backward-compatible loader allowing legacy checkpoints without ``mu_dev``/``has_mu_dev``."""
+        mu_key = prefix + "mu_dev"
+        has_key = prefix + "has_mu_dev"
+        legacy_missing_mu = mu_key not in state_dict
+        legacy_missing_has = has_key not in state_dict
+        before_missing = len(missing_keys)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if legacy_missing_mu:
+            self.mu_dev.zero_()
+        if legacy_missing_has:
+            self.has_mu_dev.fill_(False)
+        if legacy_missing_mu or legacy_missing_has:
+            drop = set()
+            if legacy_missing_mu:
+                drop.add(mu_key)
+            if legacy_missing_has:
+                drop.add(has_key)
+            missing_keys[before_missing:] = [k for k in missing_keys[before_missing:] if k not in drop]
 
     def _apply(self, fn, recurse: bool = True):
         res = super()._apply(fn, recurse=recurse)
@@ -1445,6 +1626,10 @@ class CausalTurnCastRouter(nn.Module):
             self._buffers["tau_p"] = self.tau_p.to(dtype=torch.float32)
         if self.proto_seeded.dtype != torch.bool:
             self._buffers["proto_seeded"] = self.proto_seeded.to(dtype=torch.bool)
+        if self.mu_dev.dtype != torch.float32:
+            self._buffers["mu_dev"] = self.mu_dev.to(dtype=torch.float32)
+        if self.has_mu_dev.dtype != torch.bool:
+            self._buffers["has_mu_dev"] = self.has_mu_dev.to(dtype=torch.bool)
         if self.universal_anchor_buf.dtype != torch.float32:
             self._buffers["universal_anchor_buf"] = self.universal_anchor_buf.to(dtype=torch.float32)
         if self.universal_anchor_count.dtype != torch.int64:
@@ -1469,17 +1654,108 @@ class CausalTurnCastRouter(nn.Module):
                 dist.broadcast(buf.data, src=0, group=process_group)
 
     @torch.no_grad()
-    def pool_user_turns_causal(
+    def center_and_normalize(
+        self,
+        raw_vecs: torch.Tensor,
+        *,
+        apply_centering: bool = True,
+    ) -> torch.Tensor:
+        """Subtract ``mu_dev`` (when ``has_mu_dev`` is True) and L2-normalize in FP32."""
+        device = raw_vecs.device
+        x_f = raw_vecs.detach().to(dtype=torch.float32)
+        if apply_centering and bool(self.has_mu_dev.item()):
+            mu = self.mu_dev.to(device=device, dtype=torch.float32)
+            x_f = x_f - mu
+        norm = x_f.norm(dim=-1, keepdim=True)
+        return torch.where(norm > 1e-12, x_f / (norm + self.eps), torch.zeros_like(x_f))
+
+    @torch.no_grad()
+    def update_mu_dev_ema(
+        self,
+        raw_h: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+        *,
+        lat_slot_mask: Optional[torch.Tensor] = None,
+        ema_decay: Optional[float] = None,
+        replace: bool = False,
+        sync_ddp: bool = False,
+        process_group: Optional[object] = None,
+    ) -> int:
+        """Update running Universal-Core mean vector ``mu_dev`` from raw uncentered ``h0`` vectors.
+
+        Excludes ``lat_slot_mask == True`` positions (Bus ABI v1 Claim 1) so continuous
+        visual/audio latent carriers can NEVER hijack text CAST mean-centering!
+        """
+        device = self.mu_dev.device
+        x_f = raw_h.detach().to(device=device, dtype=torch.float32)
+        if x_f.ndim == 3:
+            bsz, seq_len, hidden = x_f.shape
+            x_flat = x_f.reshape(bsz * seq_len, hidden)
+            m_flat = (
+                valid_mask.to(device=device, dtype=torch.bool).reshape(bsz * seq_len)
+                if valid_mask is not None
+                else (x_flat.norm(dim=-1) > 1e-6)
+            )
+            if lat_slot_mask is not None:
+                m_flat = m_flat & (~lat_slot_mask.to(device=device, dtype=torch.bool).reshape(bsz * seq_len))
+        elif x_f.ndim == 2:
+            x_flat = x_f
+            m_flat = (
+                valid_mask.to(device=device, dtype=torch.bool).reshape(-1)
+                if valid_mask is not None
+                else (x_flat.norm(dim=-1) > 1e-6)
+            )
+            if lat_slot_mask is not None:
+                m_flat = m_flat & (~lat_slot_mask.to(device=device, dtype=torch.bool).reshape(-1))
+        else:
+            raise ValueError(f"Expected 2D [N, H] or 3D [B, S, H] raw_h, got {tuple(x_f.shape)}")
+
+        valid_vecs = x_flat[m_flat & (x_flat.norm(dim=-1) > 1e-6)]
+        local_count = int(valid_vecs.shape[0])
+        local_sum = (
+            valid_vecs.sum(dim=0)
+            if local_count > 0
+            else torch.zeros((self.hidden_size,), dtype=torch.float32, device=device)
+        )
+
+        if sync_ddp and dist.is_available() and dist.is_initialized() and dist.get_world_size(process_group) > 1:
+            cnt_t = torch.tensor([local_count], dtype=torch.int64, device=device)
+            dist.all_reduce(cnt_t, op=dist.ReduceOp.SUM, group=process_group)
+            dist.all_reduce(local_sum, op=dist.ReduceOp.SUM, group=process_group)
+            total_count = int(cnt_t.item())
+        else:
+            total_count = local_count
+
+        if total_count <= 0:
+            return 0
+
+        batch_mean = local_sum / float(total_count)
+        if replace or not bool(self.has_mu_dev.item()):
+            self.mu_dev.copy_(batch_mean)
+            self.has_mu_dev.fill_(True)
+        else:
+            decay = self.mu_dev_ema_decay if ema_decay is None else float(ema_decay)
+            self.mu_dev.mul_(decay).add_(batch_mean, alpha=(1.0 - decay))
+        return total_count
+
+    @torch.no_grad()
+    def pool_user_turns_raw(
         self,
         h0: torch.Tensor,
         turn_ids: torch.Tensor,
         is_user_prompt: torch.Tensor,
+        *,
+        bos_or_sys_mask: Optional[torch.Tensor] = None,
+        lat_slot_mask: Optional[torch.Tensor] = None,
+        continuation_prefix_fallback: Optional[bool] = None,
+        fallback_prefix_len: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        """Causal scatter_add_ pooling over ``is_user_prompt`` tokens per ``(b, turn_id)``.
+        """Causal scatter_add_ pooling returning UNCENTERED raw turn means ``[M, H]``.
 
-        Returns:
-            ``(h_hat [M, H], counts [M], flat_gid [B*S], max_turns_per_seq)``
-            where ``M = B * max_turns_per_seq``.
+        For any valid turn with zero ``is_user_prompt`` tokens (document continuation
+        window), falls back to pooling that turn's causal prefix
+        (``rel_pos < min(prefix_len, S)``, excluding ``bos_or_sys_mask`` and
+        ``lat_slot_mask``) when ``continuation_prefix_fallback`` is enabled.
         """
         if h0.ndim != 3:
             raise ValueError(f"Expected 3D h0 [B, S, H], got {tuple(h0.shape)}")
@@ -1498,23 +1774,138 @@ class CausalTurnCastRouter(nn.Module):
         batch_off = torch.arange(bsz, dtype=torch.int64, device=device).unsqueeze(1) * max_turns
         flat_gid = (batch_off + t_safe).reshape(-1)  # [B * S]
 
+        non_lat_flat: Optional[torch.Tensor] = (
+            ~lat_slot_mask.to(device=device, dtype=torch.bool).reshape(-1)
+            if lat_slot_mask is not None
+            else None
+        )
+
         u_mask = (is_user_prompt.to(device=device, dtype=torch.bool) & valid_turn).reshape(-1)
-        flat_h = h0_det.reshape(-1, hidden) * u_mask.float().unsqueeze(-1)
-
-        sum_h = torch.zeros((total_turns, hidden), dtype=torch.float32, device=device)
-        sum_h.scatter_add_(0, flat_gid.unsqueeze(-1).expand(-1, hidden), flat_h)
-
+        if non_lat_flat is not None:
+            u_mask = u_mask & non_lat_flat
         counts = torch.zeros((total_turns,), dtype=torch.float32, device=device)
         counts.scatter_add_(0, flat_gid, u_mask.float())
 
-        mean_h = sum_h / counts.clamp(min=1.0).unsqueeze(-1)
-        norm_h = mean_h.norm(dim=-1, keepdim=True)
+        # Gate E4a continuation-window causal prefix fallback for turns with counts == 0
+        use_fb = (
+            self.continuation_prefix_fallback
+            if continuation_prefix_fallback is None
+            else bool(continuation_prefix_fallback)
+        )
+        eff_prefix = (
+            int(fallback_prefix_len)
+            if fallback_prefix_len is not None
+            else (self.continuation_prefix_len if use_fb else 0)
+        )
+        if use_fb and eff_prefix > 0 and seq_len > 0:
+            turn_needs_fb = counts == 0.0
+            if bool(turn_needs_fb.any()):
+                tok_needs_fb = turn_needs_fb[flat_gid] & valid_turn.reshape(-1)
+                if non_lat_flat is not None:
+                    tok_needs_fb = tok_needs_fb & non_lat_flat
+                if bool(tok_needs_fb.any()):
+                    pos_flat = (
+                        torch.arange(seq_len, dtype=torch.int64, device=device)
+                        .unsqueeze(0)
+                        .expand(bsz, seq_len)
+                        .reshape(-1)
+                    )
+                    valid_flat = valid_turn.reshape(-1)
+                    if non_lat_flat is not None:
+                        valid_flat = valid_flat & non_lat_flat
+                    turn_start = torch.full((total_turns,), seq_len, dtype=torch.int64, device=device)
+                    turn_start.scatter_reduce_(
+                        0,
+                        flat_gid[valid_flat],
+                        pos_flat[valid_flat],
+                        reduce="amin",
+                        include_self=True,
+                    )
+                    rel_pos = pos_flat - turn_start[flat_gid]
+                    fb_tok = tok_needs_fb & (rel_pos >= 0) & (rel_pos < eff_prefix)
+                    if bos_or_sys_mask is not None:
+                        non_bos_flat = ~bos_or_sys_mask.to(device=device, dtype=torch.bool).reshape(-1)
+                        fb_tok = fb_tok & non_bos_flat
+                    u_mask = u_mask | fb_tok
+                    counts = torch.zeros((total_turns,), dtype=torch.float32, device=device)
+                    counts.scatter_add_(0, flat_gid, u_mask.float())
+
+        flat_h = h0_det.reshape(-1, hidden) * u_mask.float().unsqueeze(-1)
+        sum_h = torch.zeros((total_turns, hidden), dtype=torch.float32, device=device)
+        sum_h.scatter_add_(0, flat_gid.unsqueeze(-1).expand(-1, hidden), flat_h)
+        mean_h = torch.where(
+            (counts > 0.0).unsqueeze(-1),
+            sum_h / counts.clamp(min=1.0).unsqueeze(-1),
+            torch.zeros_like(sum_h),
+        )
+        return mean_h, counts, flat_gid, max_turns
+
+    @torch.no_grad()
+    def pool_user_turns_causal(
+        self,
+        h0: torch.Tensor,
+        turn_ids: torch.Tensor,
+        is_user_prompt: torch.Tensor,
+        *,
+        bos_or_sys_mask: Optional[torch.Tensor] = None,
+        lat_slot_mask: Optional[torch.Tensor] = None,
+        continuation_prefix_fallback: Optional[bool] = None,
+        fallback_prefix_len: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Causal scatter_add_ pooling over ``is_user_prompt`` tokens per ``(b, turn_id)``.
+
+        Applies Gate E4a mean-centering (``mean_h - mu_dev``) BEFORE L2-normalization
+        whenever ``has_mu_dev`` is True, strictly excluding ``lat_slot_mask`` tokens!
+
+        Returns:
+            ``(h_hat [M, H], counts [M], flat_gid [B*S], max_turns_per_seq)``
+            where ``M = B * max_turns_per_seq``.
+        """
+        mean_h, counts, flat_gid, max_turns = self.pool_user_turns_raw(
+            h0,
+            turn_ids,
+            is_user_prompt,
+            bos_or_sys_mask=bos_or_sys_mask,
+            lat_slot_mask=lat_slot_mask,
+            continuation_prefix_fallback=continuation_prefix_fallback,
+            fallback_prefix_len=fallback_prefix_len,
+        )
+        centered = mean_h
+        if bool(self.has_mu_dev.item()):
+            mu = self.mu_dev.to(device=mean_h.device, dtype=torch.float32).unsqueeze(0)
+            centered = mean_h - mu
+        norm_h = centered.norm(dim=-1, keepdim=True)
         h_hat = torch.where(
             (counts > 0.0).unsqueeze(-1),
-            mean_h / (norm_h + self.eps),
-            torch.zeros_like(mean_h),
+            centered / (norm_h + self.eps),
+            torch.zeros_like(centered),
         )
         return h_hat, counts, flat_gid, max_turns
+
+    @staticmethod
+    @torch.no_grad()
+    def extract_carry_weights(
+        w_tok: torch.Tensor,
+        turn_ids: torch.Tensor,
+        *,
+        bos_or_sys_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Extract the active document turn weight ``[B, P]`` at the end of a window for carry."""
+        bsz, seq_len, num_packs = w_tok.shape
+        device = w_tok.device
+        out = torch.zeros((bsz, num_packs), dtype=torch.float32, device=device)
+        if seq_len == 0:
+            return out
+        valid = turn_ids.to(device=device) >= 0
+        if bos_or_sys_mask is not None:
+            valid = valid & (~bos_or_sys_mask.to(device=device, dtype=torch.bool))
+        pos = torch.arange(seq_len, dtype=torch.int64, device=device).unsqueeze(0).expand(bsz, seq_len)
+        last_pos = torch.where(valid, pos, torch.full_like(pos, -1)).max(dim=1).values
+        has_valid = last_pos >= 0
+        safe_pos = last_pos.clamp(min=0)
+        b_idx = torch.arange(bsz, dtype=torch.int64, device=device)
+        gathered = w_tok[b_idx, safe_pos].float()
+        return torch.where(has_valid.unsqueeze(-1), gathered, out)
 
     @torch.no_grad()
     def forward(
@@ -1524,16 +1915,38 @@ class CausalTurnCastRouter(nn.Module):
         is_user_prompt: torch.Tensor,
         *,
         bos_or_sys_mask: Optional[torch.Tensor] = None,
+        lat_slot_mask: Optional[torch.Tensor] = None,
+        prev_weights: Optional[torch.Tensor] = None,
+        continuation_prefix_fallback: Optional[bool] = None,
+        fallback_prefix_len: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute causal per-token pack routing weights ``[B, S, P]`` and turn vectors ``[M, H]``."""
+        """Compute causal per-token pack routing weights ``[B, S, P]`` and turn vectors ``[M, H]``.
+
+        Continuation-window handling (Gate E4a):
+          - If ``prev_weights`` (``[B, P]`` or ``[P]``) is supplied, any valid turn with
+            zero ``is_user_prompt`` tokens carries ``prev_weights[b]`` directly (zero
+            lookahead, exact multi-window document state carry!).
+          - Otherwise, if ``continuation_prefix_fallback`` is True (default), turns with
+            zero ``is_user_prompt`` tokens pool their causal prefix
+            (``rel_pos < min(continuation_prefix_len, S)``, default 64).
+        """
         bsz, seq_len, _ = h0.shape
-        h_hat, counts, flat_gid, _ = self.pool_user_turns_causal(h0, turn_ids, is_user_prompt)
+        use_carry = prev_weights is not None
+        h_hat, counts, flat_gid, max_turns = self.pool_user_turns_causal(
+            h0,
+            turn_ids,
+            is_user_prompt,
+            bos_or_sys_mask=bos_or_sys_mask,
+            lat_slot_mask=lat_slot_mask,
+            continuation_prefix_fallback=(False if use_carry else continuation_prefix_fallback),
+            fallback_prefix_len=fallback_prefix_len,
+        )
 
         c_hat = F.normalize(self.prototypes.float(), dim=-1, eps=self.eps)  # [P, K, H]
         # sims[m, p, k] = <h_hat[m], c_hat[p, k]>
         sims = torch.einsum("mh,pkh->mpk", h_hat, c_hat)
         s_mp = sims.max(dim=-1).values  # [M, P]
-        # Zero out turns with 0 user prompt tokens
+        # Zero out turns with 0 user prompt tokens (carried below if prev_weights is provided)
         s_mp = torch.where((counts > 0.0).unsqueeze(-1), s_mp, torch.zeros_like(s_mp))
 
         a_mp = F.relu(s_mp - self.tau_p.unsqueeze(0))  # [M, P]
@@ -1549,6 +1962,22 @@ class CausalTurnCastRouter(nn.Module):
         denom = a_top.sum(dim=-1, keepdim=True) + self.tau_slack
         w_turn = a_top / denom  # [M, P], sum <= 1.0, exact 0.0 when a_top == 0!
 
+        if use_carry:
+            pw = prev_weights.detach().to(device=h0.device, dtype=torch.float32)  # type: ignore[union-attr]
+            if pw.ndim == 1:
+                if pw.shape[0] != self.num_packs:
+                    raise ValueError(f"prev_weights shape {tuple(pw.shape)} != ({self.num_packs},)")
+                pw = pw.unsqueeze(0).expand(bsz, self.num_packs)
+            elif pw.ndim == 2:
+                if pw.shape != (bsz, self.num_packs):
+                    raise ValueError(f"prev_weights shape {tuple(pw.shape)} != {(bsz, self.num_packs)}")
+            else:
+                raise ValueError(f"prev_weights must be 1D [P] or 2D [B, P], got {tuple(pw.shape)}")
+            pw_turns = pw.unsqueeze(1).expand(bsz, max_turns, self.num_packs).reshape(
+                bsz * max_turns, self.num_packs
+            )
+            w_turn = torch.where((counts > 0.0).unsqueeze(-1), w_turn, pw_turns)
+
         # Broadcast turn weights to all user + assistant tokens in each turn
         w_tok = w_turn[flat_gid].view(bsz, seq_len, self.num_packs)
         # Zero out invalid turn_ids (< 0) and <bos>/system tokens
@@ -1558,6 +1987,80 @@ class CausalTurnCastRouter(nn.Module):
             m = bos_or_sys_mask.to(device=h0.device, dtype=torch.bool).unsqueeze(-1)
             w_tok = torch.where(m, torch.zeros_like(w_tok), w_tok)
         return w_tok, h_hat
+
+    @torch.no_grad()
+    def calibrate_from_negatives(
+        self,
+        neg_h: torch.Tensor,
+        *,
+        turn_ids: Optional[torch.Tensor] = None,
+        is_user_prompt: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
+        bos_or_sys_mask: Optional[torch.Tensor] = None,
+        quantile: float = 0.80,
+        update_mu_dev: bool = True,
+        replace_mu_dev: bool = True,
+        record_anchors: bool = True,
+        calibrate_tau: bool = True,
+        sync_ddp: bool = False,
+        process_group: Optional[object] = None,
+    ) -> torch.Tensor:
+        """Calibrate ``mu_dev`` (and optionally anchor buffer + ``tau_p``) from raw Universal Core ``h0``.
+
+        Accepts either raw pooled turn means ``[M, H]`` OR raw token activations ``[B, S, H]``
+        (with optional ``turn_ids`` + ``is_user_prompt`` for causal turn pooling).
+        """
+        device = self.prototypes.device
+        if neg_h.ndim == 3 and turn_ids is not None and is_user_prompt is not None:
+            raw_vecs, counts, _, _ = self.pool_user_turns_raw(
+                neg_h,
+                turn_ids,
+                is_user_prompt,
+                bos_or_sys_mask=bos_or_sys_mask,
+            )
+            eff_mask = counts > 0.0
+            if valid_mask is not None:
+                eff_mask = eff_mask & valid_mask.to(device=raw_vecs.device, dtype=torch.bool).reshape(-1)
+            raw_vecs = raw_vecs[eff_mask].to(device=device, dtype=torch.float32)
+        elif neg_h.ndim == 3:
+            flat = neg_h.detach().to(device=device, dtype=torch.float32).reshape(-1, self.hidden_size)
+            if valid_mask is not None:
+                flat = flat[valid_mask.to(device=device, dtype=torch.bool).reshape(-1)]
+            raw_vecs = flat[flat.norm(dim=-1) > 1e-6]
+        elif neg_h.ndim == 2:
+            flat = neg_h.detach().to(device=device, dtype=torch.float32)
+            if valid_mask is not None:
+                flat = flat[valid_mask.to(device=device, dtype=torch.bool).reshape(-1)]
+            raw_vecs = flat[flat.norm(dim=-1) > 1e-6]
+        else:
+            raise ValueError(f"Expected 2D [M, H] or 3D [B, S, H] neg_h, got {tuple(neg_h.shape)}")
+
+        if update_mu_dev:
+            self.update_mu_dev_ema(
+                raw_vecs,
+                replace=replace_mu_dev,
+                sync_ddp=sync_ddp,
+                process_group=process_group,
+            )
+
+        u_hat = self.center_and_normalize(raw_vecs, apply_centering=True)
+        if record_anchors:
+            if replace_mu_dev:
+                self.universal_anchor_buf.zero_()
+                self.universal_anchor_count.zero_()
+                self.universal_anchor_cursor.zero_()
+            self.record_universal_anchors(
+                u_hat,
+                auto_calibrate=calibrate_tau,
+                min_anchors_for_calibration=1,
+                quantile=quantile,
+                sync_ddp=sync_ddp,
+                process_group=process_group,
+                center_before_norm=False,
+            )
+        elif calibrate_tau:
+            self.calibrate_null_thresholds(u_hat, quantile=quantile, center_before_norm=False)
+        return self.tau_p
 
     @torch.no_grad()
     def record_universal_anchors(
@@ -1570,10 +2073,15 @@ class CausalTurnCastRouter(nn.Module):
         quantile: float = 0.80,
         sync_ddp: bool = False,
         process_group: Optional[object] = None,
+        center_before_norm: bool = False,
     ) -> int:
         """Record Universal Core negative-anchor turn vectors and optionally recalibrate tau_p."""
         device = self.prototypes.device
-        h_f = F.normalize(h_hat.detach().to(device=device, dtype=torch.float32), dim=-1, eps=self.eps)
+        raw_in = h_hat.detach().to(device=device, dtype=torch.float32)
+        if center_before_norm:
+            h_f = self.center_and_normalize(raw_in, apply_centering=True)
+        else:
+            h_f = F.normalize(raw_in, dim=-1, eps=self.eps)
         mask = h_f.norm(dim=-1) > 1e-4
         if valid_turn_mask is not None:
             mask = mask & valid_turn_mask.to(device=device, dtype=torch.bool)
@@ -1607,7 +2115,9 @@ class CausalTurnCastRouter(nn.Module):
             self.universal_anchor_count.fill_(cnt)
 
             if auto_calibrate and cnt >= min_anchors_for_calibration:
-                self.calibrate_null_thresholds(self.universal_anchor_buf[:cnt], quantile=quantile)
+                self.calibrate_null_thresholds(
+                    self.universal_anchor_buf[:cnt], quantile=quantile, center_before_norm=False
+                )
         return n_new
 
     @torch.no_grad()
@@ -1619,10 +2129,20 @@ class CausalTurnCastRouter(nn.Module):
         *,
         sync_ddp: bool = False,
         process_group: Optional[object] = None,
+        center_before_norm: bool = False,
     ) -> int:
-        """Online spherical EMA update (mu=0.995) of K=8 sub-prototypes (DDP-synchronized & vectorized)."""
+        """Online spherical EMA update (mu=0.995) of K=8 sub-prototypes (DDP-synchronized & vectorized).
+
+        Note: vectors returned by ``pool_user_turns_causal`` are ALREADY centered by
+        ``mu_dev`` and L2-normalized. Pass ``center_before_norm=True`` only when passing
+        raw uncentered activations directly.
+        """
         device = self.prototypes.device
-        h_f = F.normalize(h_hat.detach().to(device=device, dtype=torch.float32), dim=-1, eps=self.eps)
+        raw_in = h_hat.detach().to(device=device, dtype=torch.float32)
+        if center_before_norm:
+            h_f = self.center_and_normalize(raw_in, apply_centering=True)
+        else:
+            h_f = F.normalize(raw_in, dim=-1, eps=self.eps)
         labels = pack_labels.to(device=device, dtype=torch.int64)
         mask = (labels >= 0) & (labels < self.num_packs) & (h_f.norm(dim=-1) > 1e-4)
         if valid_turn_mask is not None:
@@ -1690,14 +2210,17 @@ class CausalTurnCastRouter(nn.Module):
         universal_h_hat: torch.Tensor,
         *,
         quantile: float = 0.80,
+        center_before_norm: bool = False,
     ) -> torch.Tensor:
         """Calibrate per-pack negative-anchor threshold tau_p on Universal Core turns."""
         if universal_h_hat.numel() == 0:
             return self.tau_p
         device = self.prototypes.device
-        u = F.normalize(
-            universal_h_hat.detach().to(device=device, dtype=torch.float32), dim=-1, eps=self.eps
-        )
+        raw_in = universal_h_hat.detach().to(device=device, dtype=torch.float32)
+        if center_before_norm:
+            u = self.center_and_normalize(raw_in, apply_centering=True)
+        else:
+            u = F.normalize(raw_in, dim=-1, eps=self.eps)
         valid = u.norm(dim=-1) > 1e-4
         u = u[valid]
         if u.shape[0] == 0:
@@ -1714,6 +2237,8 @@ class CausalTurnCastRouter(nn.Module):
             "prototypes_f32": F.normalize(self.prototypes.detach().float(), dim=-1, eps=self.eps).cpu(),
             "tau_p_f32": self.tau_p.detach().float().cpu(),
             "tau_slack_f32": torch.tensor(self.tau_slack, dtype=torch.float32),
+            "mu_dev_f32": self.mu_dev.detach().float().cpu(),
+            "has_mu_dev": self.has_mu_dev.detach().cpu(),
         }
 
 
@@ -1734,6 +2259,7 @@ class StaticMultiPackBusDispatcher(nn.Module):
         tau_coda: float = 0.65,
         enable_rms_clamp: bool = True,
         enforce_bos_sys_zero_mask: bool = True,
+        energy_conserving_mix: bool = False,
     ) -> None:
         super().__init__()
         if not pack_wrappers:
@@ -1744,6 +2270,7 @@ class StaticMultiPackBusDispatcher(nn.Module):
         self.tau_coda = float(tau_coda)
         self.enable_rms_clamp = bool(enable_rms_clamp)
         self.enforce_bos_sys_zero_mask = bool(enforce_bos_sys_zero_mask)
+        self.energy_conserving_mix = bool(energy_conserving_mix)
 
     def has_socket(self, socket_name: str) -> bool:
         return socket_name in self.abi.all_sockets
@@ -1859,6 +2386,18 @@ class StaticMultiPackBusDispatcher(nn.Module):
                 total_delta_f32 = total_delta_f32 + param_anchor
 
         delta_3d = total_delta_f32.view(bsz, seq_len, hidden).to(h.dtype)
+        # Phase-2 Bus ABI v1 Single Global FP32 Energy-Conserving Bus Mixer (with trunk-RMS restoration)
+        if self.energy_conserving_mix:
+            zero_m = bos_or_sys_mask if self.enforce_bos_sys_zero_mask else None
+            clamp_beta = min(active_betas) if active_betas else 1.0
+            h_clamp = input_bus_backward_ramp(h, clamp_beta) if self.training else h
+            h_mixed = energy_conserving_bus_mix(
+                h_clamp,
+                [delta_3d],
+                tau_max=self._tau_for_socket(socket_name),
+                zero_mask=zero_m,
+            )
+            return h_mixed, decisions_out
         # P1-1: Post-sum zero-preserving BusRMSClamp (respecting enable_rms_clamp & beta(s) ramp!)
         if self.enable_rms_clamp:
             clamp_beta = min(active_betas) if active_betas else 1.0
@@ -1894,6 +2433,7 @@ def forward_trunk_with_cast_bus(
     bos_or_sys_mask: Optional[torch.Tensor] = None,
     turn_jitter: Optional[torch.Tensor] = None,
     override_pack_weights: Optional[torch.Tensor] = None,
+    prev_cast_weights: Optional[torch.Tensor] = None,
     grad_ckpt: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Run ``Core0LoopedTrunk`` with live Layer-0 causal CAST multi-pack dispatch.
@@ -1948,7 +2488,11 @@ def forward_trunk_with_cast_bus(
             if turn_ids is None or is_user_prompt is None:
                 raise ValueError("turn_ids and is_user_prompt are required for live CausalTurnCastRouter")
             pack_weights, _ = cast_router(
-                h0, turn_ids, is_user_prompt, bos_or_sys_mask=bos_or_sys_mask
+                h0,
+                turn_ids,
+                is_user_prompt,
+                bos_or_sys_mask=bos_or_sys_mask,
+                prev_weights=prev_cast_weights,
             )
         else:
             raise ValueError("Either cast_router or override_pack_weights must be provided with dispatcher")

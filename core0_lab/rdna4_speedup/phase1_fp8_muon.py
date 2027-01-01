@@ -370,8 +370,25 @@ class OCPFP8FusedGroupedQueryAttention(FusedGroupedQueryAttention):
         cos: torch.Tensor,
         sin: torch.Tensor,
         shared_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        *,
+        attn_mask: Optional[torch.Tensor] = None,
+        committed_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         bsz, seq_len, _ = x.shape
+
+        if kv_cache is not None or committed_kv is not None:
+            return super().forward(
+                x,
+                cos,
+                sin,
+                shared_kv=shared_kv,
+                attn_mask=attn_mask,
+                committed_kv=committed_kv,
+                doc_ids=doc_ids,
+                kv_cache=kv_cache,
+            )
 
         if shared_kv is not None:
             if isinstance(self.w_qkv, OCPFP8Linear):
@@ -391,13 +408,23 @@ class OCPFP8FusedGroupedQueryAttention(FusedGroupedQueryAttention):
             k = _apply_rope(k, cos.to(k.dtype), sin.to(k.dtype))
 
         kv_out = (k, v)
-        attn = F.scaled_dot_product_attention(
-            q,
-            k.to(q.dtype),
-            v.to(q.dtype),
-            is_causal=True,
-            enable_gqa=(self.num_groups > 1),
-        )
+        if attn_mask is not None:
+            attn = F.scaled_dot_product_attention(
+                q,
+                k.to(q.dtype),
+                v.to(q.dtype),
+                attn_mask=attn_mask,
+                is_causal=False,
+                enable_gqa=(self.num_groups > 1),
+            )
+        else:
+            attn = F.scaled_dot_product_attention(
+                q,
+                k.to(q.dtype),
+                v.to(q.dtype),
+                is_causal=True,
+                enable_gqa=(self.num_groups > 1),
+            )
         attn = attn.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_dim)
         return self.w_o(attn), kv_out
 
@@ -616,6 +643,8 @@ def _rms_matched_scale(rows: int, cols: int) -> float:
 
 def partition_trunk_for_muon(
     trunk: Core0LoopedTrunk,
+    *,
+    no_decay_embed_and_norms: bool = False,
 ) -> Tuple[List[Tuple[nn.Parameter, Optional[Tuple[int, ...]], str]], List[nn.Parameter], List[nn.Parameter]]:
     """Partition trainable trunk parameters into ``(muon_specs, adamw_decay, adamw_nodecay)``.
 
@@ -626,8 +655,11 @@ def partition_trunk_for_muon(
       - ``w_o``, ``w_down`` (and unfused ``w_q/w_k/w_v/w_gate/w_up``) -> ``None``
 
     Every other trainable parameter (``embed_tokens``, ``w_in``, ``w_out``,
-    ``w_inj``, ``loop_gate_*``, ``tier1_engram_*``, all 1D ``RMSNorm``s, biases)
-    goes strictly into the AdamW groups (2D+ decay / 1D & bias no-decay).
+    ``w_inj``, ``loop_gate_*``, ``tier1_engram_*``, ``loop_phase_adarms.*``,
+    ``prelude_anchor_proj.*``, all 1D ``RMSNorm``s, biases) goes strictly into
+    the AdamW groups. When ``no_decay_embed_and_norms=True`` (Carbon Audit 17
+    Phase-2 hygiene), ``embed_tokens``, all ``RMSNorm``/``AdaRMSNorm`` params,
+    biases, and 1D params are strictly placed in ``adamw_nodecay`` (``wd = 0.0``).
     """
     muon_specs_by_id: Dict[int, Tuple[nn.Parameter, Optional[Tuple[int, ...]], str]] = {}
     ptr_to_name = {id(p): n for n, p in trunk.named_parameters()}
@@ -677,9 +709,18 @@ def partition_trunk_for_muon(
         if not p.requires_grad:
             continue
         pid = id(p)
+        lname = name.lower()
         if pid in muon_specs_by_id:
             muon_specs.append(muon_specs_by_id[pid])
-        elif p.ndim >= 2 and "norm" not in name and "bias" not in name:
+        elif no_decay_embed_and_norms and (
+            p.ndim < 2
+            or "embed_tokens" in lname
+            or "norm" in lname
+            or "adarms" in lname
+            or "bias" in lname
+        ):
+            adamw_nodecay.append(p)
+        elif p.ndim >= 2 and "norm" not in lname and "adarms" not in lname and "bias" not in lname:
             adamw_decay.append(p)
         else:
             adamw_nodecay.append(p)
@@ -816,8 +857,11 @@ class SubspaceSplitMuon(torch.optim.Optimizer):
         adamw_eps: float = 1e-8,
         adamw_weight_decay: float = 0.1,
         use_fused_adamw: Optional[bool] = None,
+        no_decay_embed_and_norms: bool = False,
     ) -> "SubspaceSplitMuon":
-        muon_specs, adamw_decay, adamw_nodecay = partition_trunk_for_muon(trunk)
+        muon_specs, adamw_decay, adamw_nodecay = partition_trunk_for_muon(
+            trunk, no_decay_embed_and_norms=no_decay_embed_and_norms
+        )
         return cls(
             muon_specs,
             adamw_decay_params=adamw_decay,

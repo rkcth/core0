@@ -24,7 +24,7 @@ import os
 import secrets
 import struct
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -301,6 +301,72 @@ def load_canonical_lut(
     return torch.from_numpy(arr.astype(np.int64)).to(torch.uint32)
 
 
+def union_arm_f3_bloom_binaries(
+    bloom_paths: Sequence[str | Path],
+    *,
+    out_path: Optional[str | Path] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Static1BitBloomAdmissionFilter]]:
+    """Compute exact bitwise OR union ``Bloom_v1 | Bloom_v2 | ...`` across compatible Arm F3 Blooms.
+
+    Enforces identical per-order ``num_slots``, ``num_hashes``, ``seed_base``, and
+    ``canonical_lut_sha256`` (when present) so Phase-1 learned S3-1B rows stay 100%
+    intact while unlocking Phase-2 multilingual + Bus/REPL n-grams (Carbon Audit 17 §2).
+    """
+    paths = [Path(p) for p in bloom_paths]
+    if not paths:
+        raise ValueError("union_arm_f3_bloom_binaries requires at least one Bloom path")
+
+    base_header, filters = read_arm_f3_bloom_binary(paths[0])
+    base_lut_sha = base_header.get("canonical_lut_sha256")
+    min_df = int(base_header.get("min_df", 3))
+    sources = [str(paths[0])]
+
+    for extra_p in paths[1:]:
+        hdr_i, flt_i = read_arm_f3_bloom_binary(extra_p)
+        lut_i = hdr_i.get("canonical_lut_sha256")
+        if base_lut_sha and lut_i and str(base_lut_sha).lower() != str(lut_i).lower():
+            raise ValueError(
+                f"Cannot union Arm F3 Blooms with mismatched canonical_lut_sha256: "
+                f"{paths[0]} ({str(base_lut_sha)[:16]}...) vs {extra_p} ({str(lut_i)[:16]}...)"
+            )
+        if not base_lut_sha and lut_i:
+            base_lut_sha = lut_i
+        for name in ORDER_NAMES:
+            f0 = filters[name]
+            fi = flt_i[name]
+            if (
+                f0.num_slots != fi.num_slots
+                or f0.num_hashes != fi.num_hashes
+                or f0.seed_base != fi.seed_base
+            ):
+                raise ValueError(
+                    f"Incompatible Arm F3 Bloom geometry on order {name!r} for {extra_p}: "
+                    f"base=(slots={f0.num_slots}, h={f0.num_hashes}, seed={f0.seed_base}) vs "
+                    f"extra=(slots={fi.num_slots}, h={fi.num_hashes}, seed={fi.seed_base})"
+                )
+            f0.packed_bits.bitwise_or_(fi.packed_bits)
+        sources.append(str(extra_p))
+
+    union_header: Dict[str, Any] = dict(base_header)
+    union_header["union_sources"] = sources
+    union_header["is_union"] = len(sources) > 1
+    if base_lut_sha:
+        union_header["canonical_lut_sha256"] = base_lut_sha
+
+    if out_path is not None:
+        write_arm_f3_bloom_binary(
+            out_path,
+            filters,
+            min_df=min_df,
+            extra_header={
+                k: v
+                for k, v in union_header.items()
+                if k not in ("orders", "schema_version", "format", "min_df", "bits_per_slot")
+            },
+        )
+    return union_header, filters
+
+
 def build_arm_f3_tier1_engram_from_bloom(
     *,
     vocab_size: int = 65_536,
@@ -308,6 +374,7 @@ def build_arm_f3_tier1_engram_from_bloom(
     canon_lut: Optional[torch.Tensor] = None,
     canon_lut_path: Optional[str | Path] = None,
     bloom_bin_path: Optional[str | Path] = None,
+    bloom_union_paths: Optional[Sequence[str | Path]] = None,
     bloom_specs: Optional[Dict[str, Dict[str, int]]] = None,
     fallback_bloom_counters: int = 1 << 20,
     fallback_bloom_hashes: int = 3,
@@ -315,23 +382,40 @@ def build_arm_f3_tier1_engram_from_bloom(
 ) -> Tuple[MultiHeadEngramTable, Dict[str, Any]]:
     """Build locked Arm F3 Tier-1 Engram (`4x8d`) wired to offline cross-doc df>=3 Bloom.
 
+    Supports loading either a single ``bloom_bin_path`` OR a ``Bloom_v1 | Bloom_v2``
+    bitwise OR union via ``bloom_union_paths`` (or combining both).
     When ``bloom_bin_path`` embeds ``canonical_lut_sha256`` and ``vocab_size == 65_536``,
     verifies exact SHA-256 parity against ``canon_lut_path`` so a missing or mismatched
     LUT can never silently corrupt SplitMix64 n-gram keys.
     """
+    all_bloom_paths: List[Path] = []
     if bloom_bin_path is not None:
-        header, filters = read_arm_f3_bloom_binary(bloom_bin_path)
+        all_bloom_paths.append(Path(bloom_bin_path))
+    if bloom_union_paths:
+        for bp in bloom_union_paths:
+            if bp is not None:
+                p_obj = Path(bp)
+                if p_obj not in all_bloom_paths:
+                    all_bloom_paths.append(p_obj)
+
+    if all_bloom_paths:
+        if len(all_bloom_paths) == 1:
+            header, filters = read_arm_f3_bloom_binary(all_bloom_paths[0])
+            mode_label = "static_1bit_offline"
+        else:
+            header, filters = union_arm_f3_bloom_binaries(all_bloom_paths)
+            mode_label = "static_1bit_offline_union"
         expected_lut_sha = header.get("canonical_lut_sha256")
         if expected_lut_sha and vocab_size == 65_536:
             if canon_lut_path is None:
                 raise ValueError(
-                    f"Arm F3 Bloom {bloom_bin_path} requires canonical LUT sha256={expected_lut_sha[:16]}..., "
+                    f"Arm F3 Bloom {all_bloom_paths[0]} requires canonical LUT sha256={expected_lut_sha[:16]}..., "
                     "but no --canon-lut file was provided!"
                 )
             actual_lut_sha = _sha256_file(Path(canon_lut_path))
             if actual_lut_sha.lower() != str(expected_lut_sha).lower():
                 raise ValueError(
-                    f"Canonical LUT SHA-256 mismatch for Arm F3 Bloom {bloom_bin_path}: "
+                    f"Canonical LUT SHA-256 mismatch for Arm F3 Bloom {all_bloom_paths[0]}: "
                     f"expected {expected_lut_sha[:16]}..., got {actual_lut_sha[:16]}..."
                 )
 
@@ -354,8 +438,9 @@ def build_arm_f3_tier1_engram_from_bloom(
                 "threshold": filters[name].threshold,
             }
         info = {
-            "bloom_mode": "static_1bit_offline",
-            "bloom_bin_path": str(bloom_bin_path),
+            "bloom_mode": mode_label,
+            "bloom_bin_path": str(all_bloom_paths[0]),
+            "bloom_union_paths": [str(p) for p in all_bloom_paths],
             "bloom_specs": specs_out,
             "bloom_header_min_df": int(header.get("min_df", 3)),
             "canonical_lut_sha256": expected_lut_sha,

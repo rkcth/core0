@@ -1393,6 +1393,8 @@ class MultiHeadEngramTable(nn.Module):
         self,
         canon_ids: torch.Tensor,
         valid_token_mask: Optional[torch.Tensor] = None,
+        *,
+        segment_ids: Optional[torch.Tensor] = None,
     ) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
         bsz, seq_len = canon_ids.shape
         device = canon_ids.device
@@ -1407,7 +1409,10 @@ class MultiHeadEngramTable(nn.Module):
             valid = torch.zeros((bsz, seq_len), dtype=torch.bool, device=device)
             if seq_len > offset:
                 out[:, offset:] = canon_ids[:, :-offset]
-                valid[:, offset:] = v0[:, :-offset] & v0[:, offset:]
+                v_pair = v0[:, :-offset] & v0[:, offset:]
+                if segment_ids is not None:
+                    v_pair = v_pair & (segment_ids[:, :-offset] == segment_ids[:, offset:])
+                valid[:, offset:] = v_pair
             return out, valid
 
         t0 = canon_ids
@@ -1422,6 +1427,31 @@ class MultiHeadEngramTable(nn.Module):
             "skip_bigram_2": (hash_ngram_keys((t3, t0), self.ORDER_SALTS[2]), v3),
             "trigram": (hash_ngram_keys((t2, t1, t0), self.ORDER_SALTS[3]), v_tri),
         }
+
+    @staticmethod
+    def _build_ngram_segment_ids(
+        token_ids: torch.Tensor,
+        *,
+        eod_token_id: Optional[int] = None,
+        lat_slot_mask: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Build monotonic segment IDs resetting n-gram lookback after ``<eod>`` and across ``<lat_slot>``."""
+        if eod_token_id is None and lat_slot_mask is None:
+            return None
+        bsz, seq_len = token_ids.shape
+        device = token_ids.device
+        inc = torch.zeros((bsz, seq_len), dtype=torch.int64, device=device)
+        if eod_token_id is not None and seq_len > 1:
+            is_eod = token_ids == int(eod_token_id)
+            inc[:, 1:] = inc[:, 1:] + is_eod[:, :-1].to(torch.int64)
+        if lat_slot_mask is not None:
+            lat_b = lat_slot_mask.to(device=device, dtype=torch.bool)
+            # Increment ON <lat_slot> AND immediately AFTER <lat_slot> so NO skip-1/skip-2/trigram
+            # can ever bridge across a latent carrier span!
+            inc = inc + lat_b.to(torch.int64)
+            if seq_len > 1:
+                inc[:, 1:] = inc[:, 1:] + lat_b[:, :-1].to(torch.int64)
+        return inc.cumsum(dim=1)
 
     def enable_int4_ste(self) -> None:
         self.use_int4_ste = True
@@ -1440,6 +1470,9 @@ class MultiHeadEngramTable(nn.Module):
         out_dtype: torch.dtype = torch.float32,
         return_raw: bool = False,
         validate_bounds: bool = True,
+        eod_token_id: Optional[int] = None,
+        lat_slot_token_id: Optional[int] = None,
+        lat_slot_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Lookup multi-head Engram embeddings and apply damped RMS (c = 1.0)."""
         if token_ids.ndim != 2:
@@ -1447,23 +1480,41 @@ class MultiHeadEngramTable(nn.Module):
         if update_bloom is None:
             update_bloom = self.training
 
+        eff_lat_mask: Optional[torch.Tensor] = None
+        if lat_slot_mask is not None:
+            eff_lat_mask = lat_slot_mask.to(device=token_ids.device, dtype=torch.bool)
+        if lat_slot_token_id is not None:
+            tok_lat = token_ids == int(lat_slot_token_id)
+            eff_lat_mask = tok_lat if eff_lat_mask is None else (eff_lat_mask | tok_lat)
+
+        eff_valid_mask = valid_mask
+        if eff_lat_mask is not None:
+            not_lat = ~eff_lat_mask
+            eff_valid_mask = not_lat if eff_valid_mask is None else (eff_valid_mask & not_lat)
+
+        segment_ids = self._build_ngram_segment_ids(
+            token_ids, eod_token_id=eod_token_id, lat_slot_mask=eff_lat_mask
+        )
+
         canon_ids = canonicalize_token_ids(
             token_ids,
             self.canon_lut_i64,
-            valid_mask=valid_mask,
+            valid_mask=eff_valid_mask,
             validate_bounds=validate_bounds,
         )
 
-        # Order 0: exact-sized unigram lookup (respects padding valid_mask if given).
+        # Order 0: exact-sized unigram lookup (respects padding & <lat_slot> hard-zero!).
         u_vec = self.unigram(
             canon_ids,
-            active_mask=valid_mask,
+            active_mask=eff_valid_mask,
             use_int4_ste=self.use_int4_ste,
             out_dtype=out_dtype,
         )
 
         # Orders 1..4: vectorized 4-order x num_heads hashing + single fused lookup!
-        order_keys = self._extract_order_keys(canon_ids, valid_token_mask=valid_mask)
+        order_keys = self._extract_order_keys(
+            canon_ids, valid_token_mask=eff_valid_mask, segment_ids=segment_ids
+        )
         keys_list: List[torch.Tensor] = []
         admitted_list: List[torch.Tensor] = []
         for name in self.ORDER_NAMES:
