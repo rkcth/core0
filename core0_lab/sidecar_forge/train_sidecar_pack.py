@@ -54,7 +54,7 @@ if __package__ in (None, ""):
     if _PARENT_DIR not in sys.path:
         sys.path.insert(0, _PARENT_DIR)
 
-from core0_lab.fusion_primitives.bus_tokens import TOK_BOS, TOK_IM_END, TOK_IM_START, TOK_SYSTEM
+from core0_lab.fusion_primitives.bus_tokens import TOK_BOS, TOK_EOS, TOK_IM_END, TOK_IM_START, TOK_SYSTEM
 from core0_lab.m3_train.arm_f3_bloom import build_arm_f3_tier1_engram_from_bloom, load_canonical_lut
 from core0_lab.pack_forge.engram_multihead import MultiHeadEngramTable
 from core0_lab.pack_forge.trunk_backbone import (
@@ -289,6 +289,21 @@ def check_gpu_memory_guard(
 # ---------------------------------------------------------------------------
 
 
+def mask_cross_doc_eos_bos_targets(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    eos_id: int = TOK_EOS,
+    bos_id: int = TOK_BOS,
+    ignore_index: int = -100,
+) -> np.ndarray:
+    """Mask cross-document ``EOS -> BOS`` targets with ``-100`` (matches ``m3_train/shard_loader.py``)."""
+    cross_doc = (x == int(eos_id)) & (y == int(bos_id))
+    if not bool(cross_doc.any()):
+        return y
+    return np.where(cross_doc, int(ignore_index), y)
+
+
 class SidecarTokenStream:
     """Deterministic uint16 shard reader (or synthetic smoke-test stream) with exact cursor resume.
 
@@ -405,11 +420,16 @@ class SidecarTokenStream:
         self.window_idx = rem
         arr = self._get_mmap(f_idx)
         p = rem * stride
-        x = np.asarray(arr[p : p + stride], dtype=np.int64)
-        y = np.asarray(arr[p + 1 : p + stride + 1], dtype=np.int64)
+        raw_x = np.asarray(arr[p : p + stride], dtype=np.int64)
+        raw_y = np.asarray(arr[p + 1 : p + stride + 1], dtype=np.int64)
+        # Mask cross-document EOS -> BOS transitions with -100 (matches m3_train/shard_loader.py)
+        masked_y = mask_cross_doc_eos_bos_targets(raw_x, raw_y)
         if self.vocab_size < 65_536:
-            x = x % self.vocab_size
-            y = y % self.vocab_size
+            x = raw_x % self.vocab_size
+            y = np.where(masked_y == -100, -100, masked_y % self.vocab_size)
+        else:
+            x = raw_x
+            y = masked_y
         return x, y
 
     def _next_synthetic_window(self, seq_num: int) -> Tuple[np.ndarray, np.ndarray]:

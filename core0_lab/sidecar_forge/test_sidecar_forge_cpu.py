@@ -53,8 +53,8 @@ if __package__ in (None, ""):
     if _PARENT_DIR not in sys.path:
         sys.path.insert(0, _PARENT_DIR)
 
-from core0_lab.fusion_primitives.bus_tokens import TOK_BOS, TOK_IM_END, TOK_IM_START, TOK_SYSTEM
-from core0_lab.pack_forge.trunk_backbone import Core0LoopedTrunk, TrunkConfig
+from core0_lab.fusion_primitives.bus_tokens import TOK_BOS, TOK_EOS, TOK_IM_END, TOK_IM_START, TOK_SYSTEM
+from core0_lab.pack_forge.trunk_backbone import Core0LoopedTrunk, TrunkConfig, chunked_factorized_ce_loss
 from core0_lab.rdna4_speedup.phase0_lossless import HeadParallelArmF3Engram
 from core0_lab.sidecar_forge.sidecar_arch import (
     CORE0_SOCKET_ORDER,
@@ -1634,6 +1634,89 @@ def test_require_tier1_engram_and_shard_dir_guard() -> None:
     print("  --require-tier1-engram runtime guard & train/val shard discovery guard: PASS")
 
 
+def test_sidecar_stream_eos_bos_target_mask() -> None:
+    _banner("6E. Verifying SidecarTokenStream cross-document EOS -> BOS -100 target masking...")
+    with tempfile.TemporaryDirectory(prefix="sidecar_eos_bos_mask_") as tmp:
+        shard_dir = Path(tmp) / "train"
+        shard_dir.mkdir(parents=True)
+
+        # Pack 3 explicit documents framed with [TOK_BOS, ..., TOK_EOS]
+        doc1 = [TOK_BOS, 10, 11, 12, TOK_EOS]
+        doc2 = [TOK_BOS, 20, 21, 22, 23, TOK_EOS]
+        doc3 = [TOK_BOS, 30, 31, 32, TOK_EOS]
+        raw_seq = (doc1 + doc2 + doc3) * 4  # 60 tokens
+        np.asarray(raw_seq, dtype=np.uint16).tofile(shard_dir / "shard_0000.u16")
+
+        # 1) Full 64K vocab stream: EOS -> BOS masked to -100; all in-doc transitions (including
+        #    BOS -> first_tok and last_tok -> EOS) stay strictly unmasked!
+        stream = SidecarTokenStream(
+            "eos_bos_64k",
+            shard_dir=shard_dir,
+            vocab_size=65_536,
+            seq_len=16,
+            rank=0,
+            world_size=1,
+            allow_synthetic=False,
+        )
+        batch = stream.next_batch(2)
+        x = batch["token_ids"]
+        y = batch["targets"]
+        # Window 0 spans raw_seq[0:17]:
+        #   raw_seq[0:17] = [BOS,10,11,12,EOS, BOS,20,21,22,23,EOS, BOS,30,31,32,EOS, BOS]
+        #   Cross-doc EOS -> BOS transitions occur at indices 4 (raw[4]=EOS, raw[5]=BOS),
+        #   10 (raw[10]=EOS, raw[11]=BOS), and 15 (raw[15]=EOS, raw[16]=BOS)!
+        expected_x0 = raw_seq[0:16]
+        expected_y0 = [
+            -100 if (raw_seq[i] == TOK_EOS and raw_seq[i + 1] == TOK_BOS) else raw_seq[i + 1]
+            for i in range(16)
+        ]
+        assert x[0].tolist() == expected_x0
+        assert y[0].tolist() == expected_y0
+        assert y[0, 4].item() == -100 and y[0, 10].item() == -100 and y[0, 15].item() == -100
+        # In-document transitions: BOS -> first token & last token -> EOS MUST stay unmasked!
+        assert y[0, 0].item() == 10   # BOS -> 10
+        assert y[0, 3].item() == TOK_EOS  # 12 -> EOS
+        assert y[0, 5].item() == 20   # BOS -> 20
+        assert y[0, 9].item() == TOK_EOS  # 23 -> EOS
+        assert y[0, 11].item() == 30  # BOS -> 30
+        assert y[0, 14].item() == TOK_EOS  # 32 -> EOS
+
+        # 2) Tiny vocab stream (vocab_size=256) reading real 64K shard: -100 preserved across modulo!
+        stream_tiny = SidecarTokenStream(
+            "eos_bos_tiny",
+            shard_dir=shard_dir,
+            vocab_size=256,
+            seq_len=16,
+            rank=0,
+            world_size=1,
+            allow_synthetic=False,
+        )
+        b_tiny = stream_tiny.next_batch(1)
+        yt = b_tiny["targets"][0]
+        assert yt[4].item() == -100 and yt[10].item() == -100 and yt[15].item() == -100
+        assert yt[0].item() == 10 and yt[3].item() == (TOK_EOS % 256)
+        assert int((yt == -100).sum().item()) == 3
+
+        # 3) End-to-end CE backward check: -100 boundary positions receive exact 0.0 gradient!
+        torch.manual_seed(7)
+        u = torch.randn(1, 16, 16, requires_grad=True)
+        emb = torch.randn(256, 16)
+        loss = chunked_factorized_ce_loss(u, emb, b_tiny["targets"], chunk_size=8)
+        assert math.isfinite(float(loss.item()))
+        loss.backward()
+        assert u.grad is not None
+        for masked_pos in (4, 10, 15):
+            assert float(u.grad[0, masked_pos].abs().max().item()) == 0.0, (
+                f"Expected exact 0 grad at masked EOS->BOS boundary pos {masked_pos}"
+            )
+        for active_pos in (0, 1, 2, 3, 5, 9, 11, 14):
+            assert float(u.grad[0, active_pos].abs().max().item()) > 0.0, (
+                f"Expected non-zero grad at in-doc pos {active_pos}"
+            )
+
+    print("  SidecarTokenStream cross-document EOS -> BOS -100 masking & zero-grad boundary check: PASS")
+
+
 # ---------------------------------------------------------------------------
 # 7. 4-Rank CPU Gloo Multi-Rank Test (Exact 4x RTX 3090 Topology!)
 # ---------------------------------------------------------------------------
@@ -1742,6 +1825,7 @@ def main() -> int:
     test_pack_sidecar_shards()
     test_stop_at_step_horizon_and_resume()
     test_require_tier1_engram_and_shard_dir_guard()
+    test_sidecar_stream_eos_bos_target_mask()
     print("\nALL SINGLE-RANK CPU SIDECAR FORGE TESTS PASSED!", flush=True)
     return 0
 
