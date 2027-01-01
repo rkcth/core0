@@ -15,11 +15,26 @@
 
 ---
 
+## What We Are Building (The Mission)
+
+**Our mission:** Break the "monolithic giant model" trap by building an open-source, Lego-brick AI computer (**`Core 0`** + [**`Radiance Omni`**](https://github.com/rkcth/radiance-omni)) that runs privately on everyday hardware — from a phone or laptop CPU up to a home multi-GPU rig — and lets anyone upgrade individual skills, languages, reasoning, or vision without starting over or sending private data to frontier clouds.
+
+**The Problem:** Today local AI is trapped between two extremes — small `3B–8B` models that burn ~90% of their weights memorizing trivia and syntax, or giant `70B–600B` monoliths and frontier clouds that demand massive VRAM or surrender privacy, and force you to throw everything away every time you want a new capability.
+
+### The Four Pillars
+
+1. **Separate Thinking from Memorizing** — Keep `Core 0` compact (`~500M` / `~275 MB` Q4) and focused on reasoning, paired with `0 B` VRAM System RAM/SSD Engrams and `RDM-Lite` visual memory, a compiled C++ `<c>`/`<kb>`/`<sym>` REPL for exact computation and lookup, and adaptive `R = 1..16` thinking loops.
+2. **One Open "Motherboard" Standard (`Core0 Bus ABI v1`)** — Plug in hot-swappable Domain Sidecars (`Coding`, `STEM`, `Prose`, `Portuguese`, and more), a swappable **`Reasoning Core`** (`S / M / L / XL`), and a swappable **`Perception Core`** (Vision, Video, Audio, 3D, Computer Control + swappable `GUI`/`Speech`/`Image`/`3D`/`Video` packs) scaling smoothly across 5 hardware tiers using the exact same community sidecars.
+3. **100% Open, Private, Uncensored Base + User-Controlled Safety** — `Apache-2.0` code, weights, and open data, paired with reversible `core0-guard-forge` profiles for opt-in age-appropriate, family, or domain guardrails controlled by the user.
+4. **Ship Real Tools Today, Falsify Tomorrow Empirically** — Ship usable local AI tooling today (**`Radiance Omni`**) while subjecting every architectural claim to hostile clean-context red-teaming and strict isolated `0 / A / B / A+B` real-silicon gates.
+
+> **Read the full blueprint:** [**Public Roadmap (`ROADMAP.md`)**](ROADMAP.md) (5-tier hardware ladder, live silicon gate receipts, and release milestones) · [**3-Core Architecture & Bus ABI v1 RFC (`core0_lab/16_3CORE_ARCHITECTURE_AND_ABI_V1_RFC.md`)**](core0_lab/16_3CORE_ARCHITECTURE_AND_ABI_V1_RFC.md) (locked bus contract and independent adversarial audits).
+
+---
+
 ## What is a Modular Bus Model (MBM)?
 
-Monolithic LLMs force one giant block of neural weights to memorize facts, guess arithmetic, juggle long context, and hold every domain specialty at once — so every upgrade means retraining or serving a massive monolith.
-
-A **Modular Bus Model (MBM)** is built like a **computer motherboard** around a **standardized internal bus**, separating intelligence into four specialized subsystems:
+Under the hood, a **Modular Bus Model (MBM)** implements that Lego-brick design like a **computer motherboard** around a **standardized internal bus**, separating intelligence into four specialized subsystems:
 
 1. **A Compact Reasoning Core** — small, fast neural weights devoted almost entirely to thinking, planning, and synthesis.
 2. **A Deterministic Code Bus** — compiled native code (C++) runs inline in microseconds for exact math, offline lookups, memory eviction, and verbatim copying instead of making neural weights guess.
