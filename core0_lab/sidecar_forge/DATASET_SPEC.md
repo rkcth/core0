@@ -111,9 +111,20 @@ Stage each language/source slice into its own `.parquet` or `.jsonl.gz` file(s) 
 | | **Go** | `~6%` | Clean `.go` packages & `*_test.go`; drop `vendor/` trees & `go.sum` |
 | | **SQL / Bash / Shell** | `~7%` | Clean SQL schemas/queries, POSIX/Bash scripts, Makefiles/CMake |
 | | *Config / Markup Cap* | **`< 3%` cap** | Strictly cap HTML, CSS, JSON, YAML below `3%` total; **drop** all lockfiles (`package-lock.json`, `Cargo.lock`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`), minified JS/CSS, vendored, & generated blobs |
-| **Debugging, Q&A, PRs, Issues & Tests (`~20%`)** | **StackOverflow / CodeReview / Unix & Linux / GitHub PRs & Issues** | `~20%` | Real bug fixes, unit tests, code reviews, root-cause debugging, and technical explanations (`--domain-kind coding-mixed` when `CC-BY-SA` slices are included) |
+| **Debugging, Q&A, PRs, Issues & Tests (`~10–15%`)** | **StackOverflow / CodeReview / Unix & Linux / GitHub PRs & Issues** | `~10–15%` | Real bug fixes, unit tests, code reviews, root-cause debugging, and technical explanations (`--domain-kind coding-mixed` when `CC-BY-SA` slices are included) |
+| **Coding Thinking Traces (`~5–10%`, optional)** | **Permissive (`Apache-2.0`/`MIT`) Execution-Verified Coding Reasoning Traces** | `~5–10%` | Optional execution-verified traces formatted with Core 0 bus tokens below (never closed-model CoT dumps or unverified synthetic spam) |
 
 - **File-Path Header Guidance:** When repository relative paths are available during staging, prepend a clean lightweight comment header such as `# File: <relpath>\n` (Python/Shell/YAML) or `// File: <relpath>\n` (C/C++/Rust/TS/JS/Go) to each source file so the sidecar learns cross-file module and repository structure.
+
+### Coding Thinking Traces & Core 0 Bus Token Format
+- **Recommended `5B–10B` Coding Sidecar Balance:** Aim for **~80% clean permissive source code + ~10–15% real debugging/PRs/issues/StackOverflow Q&A + ~5–10% optional permissive (`Apache-2.0`/`MIT`) execution-verified coding thinking traces**.
+- **Provenance Rule (Strict):** **NEVER** scrape proprietary/closed-model CoT dumps or unverified synthetic spam. Only include thinking traces with verified permissive licenses (`Apache-2.0`/`MIT`) whose final code solutions pass automated unit-test/execution verification.
+- **Exact Core 0 Bus Framing:** Format any coding reasoning or Q&A trace using the canonical `Core0 Bus ABI v1` chat, `<think>`, and `<c>` tags:
+  ```text
+  <|im_start|><|user|>...<|im_end|><|im_start|><|assistant|><think>...<c>expr=>val</c>...</think>...<|im_end|>
+  ```
+  `pack_sidecar_shards.py` automatically encodes these tags as atomic `Core0 Bus ABI v1` `uint16` control token IDs inside every packed `.u16` shard (`<|im_start|>=65475`, `<|im_end|>=65476`, `<|user|>=65478`, `<|assistant|>=65479`, `<think>=65480`, `</think>=65481`, `<c>=65482`, `</c>=65483`, `=>=65484`), framed by `TOK_BOS=65472` and `TOK_EOS=65473`.
+- **Stage B Polish Note:** Keeping Stage A focused on clean permissive code + real debugging/Q&A keeps the base coding pack rock-solid — heavier synthetic `<think>` + `<c>` mid-train/SFT polish can also be added cleanly in **Stage B** after the base coding pack finishes.
 
 ### Quality & Boilerplate Pre-Filtering Guidelines
 Before or during staging into raw `.jsonl.gz` / `.parquet` files for `pack_sidecar_shards.py`:

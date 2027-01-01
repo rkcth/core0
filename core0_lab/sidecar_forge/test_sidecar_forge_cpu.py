@@ -1109,7 +1109,43 @@ def test_pack_sidecar_shards() -> None:
         assert many_m1["counts"]["accepted_docs"] == 70
         assert [s["sha256"] for s in many_m1["train_shards"]] == [s["sha256"] for s in many_m2["train_shards"]]
 
-        # (g) Tampered vault file fails SHA-256 verification cleanly
+        # (g) Core0 Bus ABI v1 control-token encoding inside packed .u16 shards:
+        #     Verify <|im_start|>, <|user|>, <|assistant|>, <think>, </think>, <c>, </c>
+        #     map to exact uint16 IDs (65475, 65478, 65479, 65480, 65481, 65482, 65483)!
+        bus_in = tmp_p / "bus_trace.jsonl"
+        bus_trace_doc = (
+            "<|im_start|><|user|>Compute the exact 64-bit integer product of 19 and 23 in Python and explain briefly.<|im_end|>"
+            "<|im_start|><|assistant|><think>Let us verify the multiplication using the exact coprocessor bus: "
+            "<c>19*23=>437</c>. Now return a concise Python helper function.</think>"
+            "```python\ndef product() -> int:\n    return 19 * 23  # 437\n```<|im_end|>"
+        )
+        # Ensure this trace lands in train (deterministic non-val SHA-256[:4] % 100 != 0)
+        assert int.from_bytes(hashlib.sha256(bus_trace_doc.strip().encode("utf-8")).digest()[:4], "big") % 100 != 0
+        with open(bus_in, "w", encoding="utf-8") as bf:
+            bf.write(json.dumps({"text": bus_trace_doc, "license": "Apache-2.0"}) + "\n")
+        bus_out = tmp_p / "packed_bus_trace"
+        bus_manifest = packer.pack_sidecar_shards(
+            inputs=[bus_in],
+            output_dir=bus_out,
+            domain="coding_bus_test",
+            domain_kind="coding",
+            min_chars=64,
+        )
+        assert bus_manifest["counts"]["train_docs"] == 1
+        bus_arr = np.fromfile(bus_out / bus_manifest["train_shards"][0]["file"], dtype="<u2").tolist()
+        assert bus_arr[0] == packer.TOK_BOS and bus_arr[-1] == packer.TOK_EOS
+        expected_bus_ids = [65475, 65478, 65479, 65480, 65482, 65483, 65481]
+        # Verify every required Core0 Bus ABI v1 token ID is present in exact sequence!
+        pos = -1
+        for bid in expected_bus_ids:
+            assert bid in bus_arr, f"Missing Core0 Bus ABI v1 token ID {bid} in packed .u16 shard!"
+            nxt = bus_arr.index(bid, pos + 1)
+            assert nxt > pos
+            pos = nxt
+        assert 65476 in bus_arr and 65484 in bus_arr, "Expected <|im_end|>=65476 and =>=65484 in packed .u16 shard!"
+        assert packer.verify_sidecar_shards(bus_out)["verified"] is True
+
+        # (h) Tampered vault file fails SHA-256 verification cleanly
         bad_vault_p = tmp_p / "fake_vault.bin.zst"
         bad_vault_p.write_bytes(b"corrupted")
         try:
@@ -1121,7 +1157,7 @@ def test_pack_sidecar_shards() -> None:
     print(
         f"  pack_sidecar_shards.py PASS (150+ docs across JSONL/GZ/Parquet, "
         f"val={val_expected_count}, interleave+shuffle bit-identical, >64-file bounded windows, "
-        f"coding-mixed gate, 3/3 vault probes blocked, tamper caught, SidecarTokenStream OK)"
+        f"coding-mixed gate, Core0 Bus ABI v1 token IDs verified, 3/3 vault probes blocked, tamper caught, SidecarTokenStream OK)"
     )
 
 
