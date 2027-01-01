@@ -9,7 +9,7 @@
 [![HuggingFace: rkcth/Core0-500M-dev](https://img.shields.io/badge/HuggingFace-Core0--500M--dev-yellow.svg)](https://huggingface.co/rkcth/Core0-500M-dev)
 [![Live Training](https://img.shields.io/badge/Live%20Training-Day%201%20%C2%B7%200.52B%20tok-0ea5e9.svg)](docs/day_001_eval.json)
 
-[**3-Minute Visual Guide**](docs/HOW_CORE0_WORKS.md) · [**Technical Whitepaper & Quickstart**](docs/WHITEPAPER.md) · [**3-Core & Bus ABI v1 RFC**](core0_lab/16_3CORE_ARCHITECTURE_AND_ABI_V1_RFC.md) · [**4× 3090 Donor Quickstart**](core0_lab/sidecar_forge/DONOR_QUICKSTART_4X3090.md) · [**Sidecar Dataset Spec**](core0_lab/sidecar_forge/DATASET_SPEC.md) · [**HuggingFace Weights & Tokenizer**](https://huggingface.co/rkcth/Core0-500M-dev)
+[**Public Roadmap**](ROADMAP.md) · [**3-Minute Visual Guide**](docs/HOW_CORE0_WORKS.md) · [**Technical Whitepaper & Quickstart**](docs/WHITEPAPER.md) · [**3-Core & Bus ABI v1 RFC**](core0_lab/16_3CORE_ARCHITECTURE_AND_ABI_V1_RFC.md) · [**4× 3090 Donor Quickstart**](core0_lab/sidecar_forge/DONOR_QUICKSTART_4X3090.md) · [**Sidecar Dataset Spec**](core0_lab/sidecar_forge/DATASET_SPEC.md) · [**HuggingFace Weights & Tokenizer**](https://huggingface.co/rkcth/Core0-500M-dev)
 
 </div>
 
@@ -60,6 +60,7 @@ Core 0's four hidden-state sockets are co-trained alongside rotating "sparring" 
 
 | Resource | What's Inside |
 | :--- | :--- |
+| [**Public Roadmap (`ROADMAP.md`)**](ROADMAP.md) | Full Stages `C0`–`C7` plan, verified silicon gate receipts (`E1`, `E1-Scale-M`, `E2`, `E3-v3`, `E4a/E4b`, `M1a`, `P0`, `G1`), 3-Core Motherboard Architecture, 5-Tier Hardware Ladder, `Gate R-Loop`, and `RDM-Lite` |
 | [**3-Minute Visual Guide (`docs/HOW_CORE0_WORKS.md`)**](docs/HOW_CORE0_WORKS.md) | Plain-English walkthrough of the MBM architecture, a concrete worked `<c>/<frame>/<ptr>` trace, and the nightly compute guide |
 | [**Full Technical Details & Whitepaper (`docs/WHITEPAPER.md`)**](docs/WHITEPAPER.md) | Complete R9700 silicon gate scorecards, Day-1 evaluation breakdowns, architecture specs, and CPU-only Quickstart & build commands |
 | [**3-Core Architecture & Bus ABI v1 RFC (`core0_lab/16_3CORE_ARCHITECTURE_AND_ABI_V1_RFC.md`)**](core0_lab/16_3CORE_ARCHITECTURE_AND_ABI_V1_RFC.md) | 3-Core (`Core 0` / `Reasoning` / `Perception`) motherboard roadmap, hardened `Bus ABI v1`, `R=1..16` loop plan, and clean-context adversarial audits ([Carbon](core0_lab/15_CARBON_ADVERSARIAL_3CORE_ABI_AUDIT.md), [Ergo](core0_lab/15_ERGO_ADVERSARIAL_3CORE_ABI_AUDIT.md)) |
