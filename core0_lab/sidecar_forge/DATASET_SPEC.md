@@ -79,6 +79,8 @@ This specification is written to be **directly machine-actionable for an AI codi
 
 ### Recommended STEM Sources (`--domain stem --domain-kind stem`, target `5B–10B` tokens)
 
+> **Verified Reference Build Receipt:** See [`STEM_5B_PROVENANCE_RECEIPT.md`](STEM_5B_PROVENANCE_RECEIPT.md) for our complete, audited **`5.001B`-train-token** (`53` shards, `0.0` Sealed-Vault overlap, `100%` permissive SPDX) STEM build receipt, pinned HuggingFace commits, exact file slices, and `--verify-only` audit output.
+
 | HuggingFace Dataset | Subset / Filter Notes | Verified SPDX License | Suggested Mix Share |
 |---|---|---|---|
 | `HuggingFaceTB/finemath` | `finemath-4plus` and/or `infiwebmath-4plus` (high-scoring mathematical derivations & proofs) | `ODC-By-1.0` | `~35%` |
