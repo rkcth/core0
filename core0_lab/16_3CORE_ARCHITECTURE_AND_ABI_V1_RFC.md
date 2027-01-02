@@ -16,7 +16,7 @@ Instead of monolithic 30B–70B+ models that bloat VRAM and force a full retrain
 | **Tier 0** | **`Core 0`** (`~475M`, `~275 MB` Q4) | **OS Kernel, Bus Router, Tool Runner (`<c>`/`<kb>`/`<sym>`), & Fast `R=1` Self-Drafter.** Paired with `S3-1B` Tier-1 INT4 Engram (`769 MiB` RAM, `0 B` VRAM). | Always resident. Defines permanent **`Core0 Bus ABI v1`** (`core0_64k` tokenizer + `H = 2,304` canonical tap contract). |
 | **Domain Packs** | **Core 0 Sidecars** (`228M` / `1.5B` MoE) | Hot-swappable domain specialists (`Coding`, `STEM`, `Prose EN/DE/FR/ES/PT-BR`, `Blender/CAD`, etc.) + `0 B` VRAM Domain Engrams. | 100% plug-and-play on frozen `Core 0`. Upgrade `v1 → v2` or `228M → 1.5B` without touching `Core 0` or other packs. |
 | **Tier 1** | **`Reasoning Core`** (`S / M / L / XL`, formerly `Core 1`) | **Pure Deep Reasoning, Math, Architecture & Long-Horizon Planning.** Zero pixel/audio/video weights diluting its intelligence. | Scales `S → M → L → XL` (depth growth / sparse MoE upcycling). `S (≤2B)` attaches via additive co-socket; `M/L/XL (4B–32B)` attaches via **Pre-Softmax Logit Fusion** over shared `core0_64k` so big reasoners are never bottlenecked by `Core 0`'s 2-layer Coda. |
-| **Tier 2** | **`Perception Core`** (`Lite / Pro / Ultra`, formerly `Core 2`) | **Unified Sensory & World-Model Backbone + `<g>` C++ Coprocessor:** Vision, Video, Audio-In, 3D-Spatial Understanding, and **Computer Control (GUI screen perception)** unified together and paired with **`<g>`** (`~5–15 MB` deterministic C++ geometry/kinematics/physics/typography coprocessor). | Peer on `Core0 Bus ABI v1` (Layer-2 `<lat_slot>` carriers + typed **FP32 `SpatialFeatureBuffer`** sideband for lossless sub-pixel GUI/3D coordinates). Locks **`Perception Bus ABI v1`** for its own compact, swappable specialist/generation sidecars: **`GUI-Control`** (`~100–250M`, ~50ms), **`Gen-Speech`** (`~200–500M`), **`Gen-Image`** (`~0.6B–1.3B` unified `RDM-Lite` generation + editing), **`Gen-3D`** (`~1.2B` `.glb` meshes + Blender `bpy` feedback loop), and **`Gen-Video`** (`~1.3B–2B`, unloaded = `0 MB` VRAM). |
+| **Tier 2** | **`Perception Core`** (`Lite / Pro / Ultra`, formerly `Core 2`) | **Unified Sensory & World-Model Backbone + `<g>` C++ Coprocessor:** Vision, Video, Audio-In, 3D-Spatial Understanding, and **Computer Control (GUI screen perception)** unified together and paired with **`<g>`** (`~5–15 MB` deterministic C++ geometry/kinematics/physics/typography coprocessor). | Peer on `Core0 Bus ABI v1` (Layer-2 `<lat_slot>` carriers + typed **FP32 `SpatialFeatureBuffer`** sideband for lossless sub-pixel GUI/3D coordinates). Locks **`Perception Bus ABI v1`** for its own compact, swappable specialist/generation sidecars: **`GUI-Control`** (`~100–250M`, ~50ms), **`Gen-Speech`** (`~200–500M`), **`Gen-Audio`** (`~300–800M`), **`Gen-Image`** (`~0.6B–1.3B` unified `RDM-Lite` generation + editing), **`Gen-3D`** (`~1.2B` `.glb` meshes + Blender `bpy` feedback loop), and **`Gen-Video`** (`~1.3B–2B`, unloaded = `0 MB` VRAM). |
 
 ### 5-Tier Hardware Ladder (All Sharing One `Bus ABI v1` & Identical Sidecars)
 
@@ -71,9 +71,11 @@ These five changes are small to implement now, cost almost nothing in compute, a
 4. **Single Global FP32 Energy-Conserving Bus Mixer:**
    - *Catch:* Independent `0.50` + `0.65` clamps per writer inflate residual RMS `1.29×` per tap → `RMSNorm` shrinks `Core 0`'s Prelude/attention-sink signal to **`36%`** (`0.773^4`) across 4 taps!
    - *Fix:* Aggregate all active writers in FP32 inside **one single global `BusRMSClamp` + trunk-RMS restoration** at each tap, and read unit-`RMSNorm_no_affine(h_tap)` inside every sidecar.
-5. **Unified Single-Path `INT4 (g=64)` QAT Without Multi-Sidecar Double-Compensation:**
-   - *Catch:* Training sidecar QAT against a locked `INT4` trunk causes every sidecar to independently learn `-ε_trunk(x)`; stacking `N` sidecars sums `-(N-1)ε_trunk(x)` (double/triple over-correction!) and degrades BF16 trunks. Also `H = 2,304 = 256 × 9` and `D_ff = 6,144 = 2048 × 3` are not powers of 2 for full FWHT.
+5. **Document-Boundary `<eod>` FlexAttention Isolation & Unified Single-Path `INT4 (g=64)` QAT:**
+   - *Catch (`<eod>` bleed):* Packed multi-document sequences without block-diagonal `<eod>` masking leak attention across unrelated documents, polluting KV-frame boundaries and cross-turn isolation.
+   - *Catch (`INT4` double-compensation):* Training sidecar QAT against a locked `INT4` trunk causes every sidecar to independently learn `-ε_trunk(x)`; stacking `N` sidecars sums `-(N-1)ε_trunk(x)` (double/triple over-correction!) and degrades BF16 trunks. Also `H = 2,304 = 256 × 9` and `D_ff = 6,144 = 2048 × 3` are not powers of 2 for full FWHT.
    - *Fix:*
+     - Enforce **strict `<eod>` FlexAttention isolation** across packed document boundaries throughout Phase 2 (`5B → 20B`).
      - Train **all sidecar QAT against the clean BF16 trunk**; heal `Core 0`'s own `INT4` error **once at the source** via a `< 1.5 MiB` **`Core0-INT4-SelfHeal` micro-LoRA** loaded only when `Core 0` runs in `INT4`.
      - Freeze symmetric restricted `[-7, +7]`, `g = 64`, `FP16` scales + a deterministic PRNG channel permutation **`Π_ABI`** before `64`-pt block-Hadamard (works across Apple Metal, AMD ROCm, and NVIDIA CUDA) + **FP32 master weights during the QAT tail** + `±1e-3` MoE router jitter margin.
 
@@ -142,7 +144,12 @@ Just as **`Core 0`** pairs with **`<c>`** (our real-time C++17 math, KB, and cod
 
 Because `<g>` produces clean geometric, kinematic, instance, and text scaffolds deterministically on CPU, `Perception Core` and its generation sidecars only spend neural capacity on what neural networks actually excel at: lighting, materials, natural skin/fabric detail, motion style, and semantic grounding.
 
-### 4.5 Compact `0.6B–1.3B` `RDM-Lite` Reference-Conditioned Generation & Unified Editing
+- **Anti-N64 Coarse-to-Fine `<g>` Fade-Out (Preventing Plastic / CG-Game Artifacts):**
+  - `<g>` emits **strictly invisible structural maps** (3D skeletons, soft-depth buffers, per-instance ID masks, and crisp text/layout masks — **never** textured polygons or shaded 3D renders).
+  - During Flow/Diffusion inference, `<g>` conditioning is weighted **strong on early passes 1–2** to lock global anatomy, perspective, and layout, then **progressively faded down on refinement passes 3–4**.
+  - During training, `<g>` structural edges are **randomly blurred and jittered** so the denoiser never clings rigidly to synthetic polygon silhouettes — letting real-photo **`RDM-Lite`** references drive organic hair strands, skin micro-texture, natural fabric folds, and lens bokeh.
+
+### 4.5 Compact `0.6B–1.3B` `RDM-Lite` Reference-Conditioned Generation, Unified Editing & Timestep-Routed MoE
 
 Monolithic `14B` image/video models burn massive VRAM memorizing visual trivia, while bolted-on editing fine-tunes routinely collapse into narrow, brittle "sweet spots" (breaking on unfamiliar aspect ratios, edit strengths, or plain generation). Pairing `<g>` scaffolds with **`RDM-Lite`** lets **`0.6B–1.3B`** open sidecars cover generation, editing, and continuation cleanly inside one unified architecture:
 
@@ -158,6 +165,31 @@ Monolithic `14B` image/video models burn massive VRAM memorizing visual trivia, 
 3. **Avoiding Brittle Fine-Tune Sweet Spots:**
    - **Joint multi-regime training:** Mix base-generation replay with **real video frame pairs (`frame_t → frame_{t+k}`)** across varied aspect ratios, edit strengths, and mask coverage so editing never overfits to one rigid template or degrades text-to-image fidelity.
    - **Adaptive `1–4` Step Flow/Consistency Inference:** Run **`1–2` steps** for mobile/interactive previews and **`4–8` steps** for complex multi-subject scenes, with **`Perception Core` closed-loop verification** checking anatomy, typography, and scene constraints before returning the final result.
+4. **Timestep-Routed MoE (`2 × 0.6B`: `Layout Expert` → `Detail Expert`):**
+   - *Why standard patch-level image MoE fails:* In a 2D latent grid with `~4,096` patches per step, routing each patch independently fires virtually **all** experts on every denoising step — destroying memory-bandwidth/VRAM decode savings while introducing visible checkerboard seams across smooth skin tones and skies.
+   - *Timestep-routed fix:* Route by **denoising phase** instead of per-patch — a dedicated **`0.6B Layout Expert`** runs early high-noise passes (`t` high, locking composition, pose, and `<g>` geometry) and hands off to a **`0.6B Detail Expert`** for late low-noise passes (`t` low, rendering natural lighting, texture, and typography). Only **ONE `~350 MB` Q4 expert** is ever active in VRAM per phase, doubling total capacity at iso-active-VRAM with zero spatial seam artifacts (subject to Kill-Test #3 below).
+
+### 4.6 Synced Audio, Speech & Foley (`Gen-Speech`, `Gen-Audio` & `< 1 MB` C++ 3D Spatial DSP)
+
+Audio follows the exact same Code-Weights Fusion + `RDM-Lite` principle as vision — offloading deterministic acoustics to C++ and zero-VRAM memory while keeping neural sidecars tiny and streaming-fast:
+
+- **`Gen-Speech` (`~200M–500M`, Direct From `Core 0` Hidden States):**
+  - Attaches directly to `Core 0` canonical hidden states and emits **`Mimi` audio codec** frames at **`~150–250 ms` end-to-end streaming latency** (bypassing slow text-to-TTS round-trips).
+  - Pairs with a **1D Zipfian Speech RAM Engram** (for deduplicated codec n-grams) and preserves speaker timbre/prosody across turns via **Reference Slot #0** voice conditioning.
+- **`Gen-Audio` (`~300M–800M`, Frame-Synced Video Audio & Foley):**
+  - Driven directly by **`<g>` millisecond collision, footstep, impact, and lip-sync timelines** so every sound effect and spoken phoneme locks accurately to video frames.
+  - Retrieves clean dry acoustic references from an **`RDM-Lite` `CC0` Freesound RAM library** (`0 B` persistent VRAM) and routes dry stems through a **deterministic `< 1 MB` C++ 3D Spatial Audio DSP** (binaural HRTF panning, inverse-square distance falloff, Doppler shift, and physical room reverb) rather than asking neural weights to hallucinate 3D acoustics.
+
+### 4.7 Four Hostile Visual Generation & Editing Kill-Tests (Post-`Core0-500M v1.0` Freeze — `~1` Week, `$0` Local GPUs)
+
+> **Execution Gate:** Do **NOT** burn GPU hours on generative vision/video before `Core0-500M v1.0` freezes! Run all four hostile kill-tests on **`Sana 0.6B`** (`~1` week total on `$0` local GPUs) **only after `Core0-500M v1.0` freezes**; any mechanism that misses its pass bar is killed cleanly before scaling to full `Gen-Image` / `Gen-3D` / `Gen-Video`.
+
+| # | Hostile Kill-Test | Test Protocol | Mandatory Pass Bar (Otherwise KILL / Revise) |
+|---|---|---|---|
+| **#1** | **`RDM-Lite` + Relighting Anti-Copy-Paste** | Rare unseen subjects + multi-concept splits (subject A + material B + scene C) + adversarial **sunlit-reference → neon-night relighting trap**. | **`>= 80%` clean relighting** (zero sunlit copy-paste cutouts) **AND** a clear blind quality win over standalone `Sana 0.6B`. |
+| **#2** | **`<g>` Anti-Body-Horror + Anti-N64 Realism** | **50 hostile close-embrace / intertwined-limb prompts** comparing `Arm 0` (unguided) vs coarse-to-fine `<g>` fade-out + edge blur/jitter. | Dual bar: **`>= 60%` anatomical error reduction** vs `Arm 0` **AND** within **`<= 5%`** of unguided photography on blind photographic realism (zero N64/CG plastic look). |
+| **#3** | **`2 × 0.6B` Timestep MoE vs Single `0.6B` @ 4 Steps** | Exact **iso-active-VRAM** showdown (`Layout Expert` → `Detail Expert` vs single `0.6B` @ 4 steps) on stills and short multi-frame clips. | Must show a **clear layout + fine-detail win** with **zero temporal/video flicker**; otherwise kill Timestep MoE and keep a single `0.6B` trunk. |
+| **#4** | **`Source = Reference Slot #0` Zero-Slider Editing** | **50 messy real-world photos** spanning `5%` surgical touch-ups, `50%` object/outfit swaps, and global relighting using **ONE fixed default setting** (no per-image slider tuning). | **`>= 80%` first-try edit success** **AND** byte-locked untouched pixels outside the edit mask. |
 
 ---
 
@@ -171,7 +203,21 @@ As soon as our live `2× R9700` Phase-1 run hits **`5.0B` tokens** (currently pa
 
 ---
 
-## 6. Questions for Collaborator Review (`@rdamico84` & Community)
+## 6. Phased Master Release & Dependency Schedule ("Never Miss an ABI Window, Never Delay Core Releases")
+
+We lock every wire-level **`Core0 Bus ABI v1`** hook during Phase 2 (`5B → 20B`) so future Cores plug in cleanly with zero trunk retrains — while shipping `Core0-500M v1.0`, production sidecars, and `Reasoning Core` immediately with **zero waiting** on vision, audio, or video R&D:
+
+| Phase / Release | Window / Gate | Concrete Deliverables & Hard Dependencies |
+|---|---|---|
+| **Milestone 0 — Pre-Freeze ABI Lock & Phase 2** | **`Jan 2–8` → `5B → 20B` Tandem WSD** | `5.0B` 4-Gate Diagnostics + `Core0-500M-5B-PilotBase` weekend pilots + `Gate R-Loop` (`R=1..16`) → launch **Phase 2 (`5B → 20B` Tandem WSD)** baking in **all 5 wire-level `Bus ABI v1` invariants NOW**: (1) `64/64` reserved tokens active, (2) Layer-2 `<lat_slot>` carriers, (3) Committed-KV `R=1..16` + once-per-token lifecycle taps, (4) Global FP32 Bus Mixer, and (5) `<eod>` FlexAttention isolation. |
+| **Release 1 — `Core0-500M v1.0` + Production Sidecars** | **Ships Immediately After `20B` Freeze *(ZERO Wait for Vision/Video!)*** | Frozen **`Core0-500M v1.0`** (`INT4 g=64` QAT + `<1.5 MiB` `Core0-INT4-SelfHeal`) + production packs **`omni-pack-coding`**, **`omni-pack-stem`**, **`omni-pack-prose-en`**, **`omni-pack-prose-pt`** (with overlapping age-band conditioning) + **`Pack-Forge SDK`** + **`core0-guard-forge`** + **`Radiance Omni v3.5.0`** (Desktop GUI + Ampere `sm_86` + native Core 0 runtime). |
+| **Release 2 — `Reasoning Core S` (`~2B` MoE)** | **Post-Release 1 *(Drop-In Over Frozen `Core0-500M v1.0`)*** | Dedicated additive reasoning co-socket over frozen `Core0-500M v1.0`, verified by `Gate ABI-3` (`0 / Domain / Reasoning / Domain+Reasoning` with zero domain-pack dilution). |
+| **Release 3 — `Perception Core` Understanding + `GUI-Control` + `Gen-Speech`** | **Post-Release 1/2 *(Fast-Path Day-1 Plug-In)*** | Fast-path plug-in of permissive `Apache-2.0`/`MIT` **`SigLIP-2`** + **`Whisper`/`Mimi`** directly into `Core 0`'s already-trained Layer-2 `<lat_slot>` carriers + typed **`SpatialFeatureBuffer`** + **`RDM-Lite` Understanding packs** + **`GUI-Control`** + **`Gen-Speech`**, gated by **Ricardo & Greppy's Adversarial 3D Closed-Loop Benchmark (§4.3)**. |
+| **Release 4 — `Gen-Image` Unified Gen/Edit + `Gen-3D` + `Gen-Audio` + `Gen-Video` + `<g>`** | **Strictly Gated by Kill-Tests #1–#4 *(ZERO Delay to Releases 1–3!)*** | Compact `0.6B–1.3B` `RDM-Lite` + `<g>` coarse-to-fine fade-out + `Gen-Image` (unified gen/edit), `Gen-3D`, `Gen-Audio` (`<1 MB` C++ 3D Spatial DSP), and `Gen-Video` — promoted **only** after passing **Kill-Tests #1–#4 (§4.7)** on `Sana 0.6B` (`~1` week `$0` local GPUs post-`v1.0` freeze). |
+
+---
+
+## 7. Questions for Collaborator Review (`@rdamico84` & Community)
 
 1. **Variable `R = 1..16` & Sidecar Training (`4× RTX 3090`):** With **once-per-token lifecycle taps** (`Post-Prelude`, `r=0 Mid-Core`, `Final-Loop Core Exit`, `Late Coda`), training a Coding Sidecar on `4× 3090` stays the exact same cost and speed — does running occasional randomized `R ∈ {1, 2, 4, 8}` during sidecar training look clean on your `4× 3090` rig?
 2. **Portuguese (`prose-pt-228m`) + Overlapping Age/Grade Kid-Safe Conditioning:** See [PROSE_CHAT_DATASET_HUNT.md](sidecar_forge/PROSE_CHAT_DATASET_HUNT.md) (§6 & §7) — we live-verified 9 ungated permissive Brazilian Portuguese (`pt-BR`) corpora plus developer-authored overlapping age-band `<|system|>` conditioning + `core0-guard-forge` kid-safe vectors (`α = 0` stays 100% uncensored; `+α` enables family/kid mode). Any `pt-BR` children's / educational / literary sources we should add?
