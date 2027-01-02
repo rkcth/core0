@@ -16,7 +16,7 @@ Instead of monolithic 30B–70B+ models that bloat VRAM and force a full retrain
 | **Tier 0** | **`Core 0`** (`~475M`, `~275 MB` Q4) | **OS Kernel, Bus Router, Tool Runner (`<c>`/`<kb>`/`<sym>`), & Fast `R=1` Self-Drafter.** Paired with `S3-1B` Tier-1 INT4 Engram (`769 MiB` RAM, `0 B` VRAM). | Always resident. Defines permanent **`Core0 Bus ABI v1`** (`core0_64k` tokenizer + `H = 2,304` canonical tap contract). |
 | **Domain Packs** | **Core 0 Sidecars** (`228M` / `1.5B` MoE) | Hot-swappable domain specialists (`Coding`, `STEM`, `Prose EN/DE/FR/ES/PT-BR`, `Blender/CAD`, etc.) + `0 B` VRAM Domain Engrams. | 100% plug-and-play on frozen `Core 0`. Upgrade `v1 → v2` or `228M → 1.5B` without touching `Core 0` or other packs. |
 | **Tier 1** | **`Reasoning Core`** (`S / M / L / XL`, formerly `Core 1`) | **Pure Deep Reasoning, Math, Architecture & Long-Horizon Planning.** Zero pixel/audio/video weights diluting its intelligence. | Scales `S → M → L → XL` (depth growth / sparse MoE upcycling). `S (≤2B)` attaches via additive co-socket; `M/L/XL (4B–32B)` attaches via **Pre-Softmax Logit Fusion** over shared `core0_64k` so big reasoners are never bottlenecked by `Core 0`'s 2-layer Coda. |
-| **Tier 2** | **`Perception Core`** (`Lite / Pro / Ultra`, formerly `Core 2`) | **Unified Sensory & World-Model Backbone:** Vision, Video, Audio-In, 3D-Spatial Understanding, and **Computer Control (GUI screen perception)** unified together so modalities reinforce each other. | Peer on `Core0 Bus ABI v1` (Layer-2 `<lat_slot>` carriers + typed **FP32 `SpatialFeatureBuffer`** sideband for lossless sub-pixel GUI/3D coordinates). Locks **`Perception Bus ABI v1`** for its own swappable specialist/generation sidecars: **`GUI-Control`** (`~100–250M`, ~50ms), **`Gen-Speech`** (`~200–500M`), **`Gen-Image`** (`~1–4B`), **`Gen-3D`** (`~1–2B` `.glb` meshes + Blender `bpy` feedback loop), and **`Gen-Video`** (`~3–8B`, unloaded = `0 MB` VRAM). |
+| **Tier 2** | **`Perception Core`** (`Lite / Pro / Ultra`, formerly `Core 2`) | **Unified Sensory & World-Model Backbone + `<g>` C++ Coprocessor:** Vision, Video, Audio-In, 3D-Spatial Understanding, and **Computer Control (GUI screen perception)** unified together and paired with **`<g>`** (`~5–15 MB` deterministic C++ geometry/kinematics/physics/typography coprocessor). | Peer on `Core0 Bus ABI v1` (Layer-2 `<lat_slot>` carriers + typed **FP32 `SpatialFeatureBuffer`** sideband for lossless sub-pixel GUI/3D coordinates). Locks **`Perception Bus ABI v1`** for its own compact, swappable specialist/generation sidecars: **`GUI-Control`** (`~100–250M`, ~50ms), **`Gen-Speech`** (`~200–500M`), **`Gen-Image`** (`~0.6B–1.3B` unified `RDM-Lite` generation + editing), **`Gen-3D`** (`~1.2B` `.glb` meshes + Blender `bpy` feedback loop), and **`Gen-Video`** (`~1.3B–2B`, unloaded = `0 MB` VRAM). |
 
 ### 5-Tier Hardware Ladder (All Sharing One `Bus ABI v1` & Identical Sidecars)
 
@@ -79,7 +79,7 @@ These five changes are small to implement now, cost almost nothing in compute, a
 
 ---
 
-## 4. `Perception Core` Contract Hardening: 3-Way Perceptual Memory, `SpatialFeatureBuffer` Metadata & Closed-Loop 3D Benchmark
+## 4. `Perception Core` Contract Hardening, `<g>` C++ Coprocessor & Unified `RDM-Lite` Generation/Editing
 
 *Incorporating architecture and evaluation catches from collaborator review by **Ricardo (`@rdamico84`)** & **Greppy**.*
 
@@ -126,6 +126,38 @@ Bare 2D/3D coordinate arrays silently break across multi-camera views, window re
   4. **Moved, then reverted:** The targeted object transiently moves to the goal pose (including during/before occlusion) and is then reverted back to its initial pose prior to final observation.
   5. **Stale UI feedback:** The 2D GUI status indicator or inspector panel reports stale "success" / outdated coordinates that contradict the actual 3D camera observation.
 - **Pass Bar:** The blind agent must succeed across positive trials (2nd camera angle + temporary occlusion) **and** reliably reject/flag/recover on all **5 negative controls**.
+
+### 4.4 Unified Code-Weights Fusion: `<c>` Symbolic + `<g>` Geometric, Kinematic, Physics & Typography C++ Coprocessor
+
+> **Core Invariant:** *"Never burn billions of neural weights trying to approximate math, geometry, physics, or typography that deterministic C++ solves perfectly in `< 1–2 ms`."*
+
+Just as **`Core 0`** pairs with **`<c>`** (our real-time C++17 math, KB, and code-index REPL), **`Perception Core`** pairs with **`<g>`** — a lightweight (`~5–15 MB`, running at **`60+ FPS` even on mobile CPUs**) deterministic **C++ Geometry, 3D Kinematics, Physics & Typography Coprocessor**. Instead of forcing compact neural renderers to guess skeletal anatomy, 3D perspective, rigid-body motion, or sharp lettering from scratch, `<g>` computes exact structural buffers *before* neural pixel synthesis or action planning:
+
+| Domain | What `<g>` Solves Deterministically (`< 1–2 ms`) | Concrete Failure Mode Eliminated |
+|---|---|---|
+| **Human & Creature Anatomy *(Anti-Body-Horror Scaffold)*** | Deterministic 3D skeleton (`SMPL-X`/pose) + joint/limb collision checks + depth-ordered per-person **Instance ID masks** rasterized *before* pixel rendering. | Eliminates extra limbs, twisted joints, and fused torsos on close embraces and crowded multi-person scenes. |
+| **3D Scenes & Video Consistency** | Deterministic 3D scene graph + exact camera projection matrices + depth/normal/instance Z-buffer + rigid-body physics. | Keeps multi-angle and video-pan object permanence exact — connecting directly to **Ricardo & Greppy's two-identical-object 3D benchmark (§4.3)**. |
+| **Typography & Technical Diagrams** | Deterministic vector font / SVG / schematic rasterizer projected cleanly in 3D perspective *before* neural lighting, shading, and weathering. | Eliminates garbled sign text, warped labels, and broken circuit/CAD callouts. |
+| **Desktop & App GUI Control** | OS Accessibility Tree / window geometry extraction fused directly into the typed **FP32 `SpatialFeatureBuffer`** (§4.2). | Replaces brittle pixel-guessing with exact sub-pixel widget bounds and live window coordinates. |
+
+Because `<g>` produces clean geometric, kinematic, instance, and text scaffolds deterministically on CPU, `Perception Core` and its generation sidecars only spend neural capacity on what neural networks actually excel at: lighting, materials, natural skin/fabric detail, motion style, and semantic grounding.
+
+### 4.5 Compact `0.6B–1.3B` `RDM-Lite` Reference-Conditioned Generation & Unified Editing
+
+Monolithic `14B` image/video models burn massive VRAM memorizing visual trivia, while bolted-on editing fine-tunes routinely collapse into narrow, brittle "sweet spots" (breaking on unfamiliar aspect ratios, edit strengths, or plain generation). Pairing `<g>` scaffolds with **`RDM-Lite`** lets **`0.6B–1.3B`** open sidecars cover generation, editing, and continuation cleanly inside one unified architecture:
+
+1. **Compact Open Warm-Starts + Zero-Init `RDM-Lite` Cross-Attention:**
+   - Warm-start from compact permissive (`Apache-2.0` / `MIT`) open seeds — **`Sana 0.6B`** (`Gen-Image`), **`Wan 2.1 1.3B`** / **`LTX-Video 2B`** (`Gen-Video`), and **`TRELLIS 1.2B`** (`Gen-3D`) — and graft zero-initialized **`RDM-Lite` Reference Cross-Attention** layers onto the backbone.
+   - At `t = 0`, run **one batched ANN lookup (`~1.5 ms`, `0 B` persistent VRAM)** to pull **`K = 4..8` dense reference latents** into VRAM (`< 100 KiB`). Use **multi-query concept splitting** (retrieving separate references for distinct subjects, materials, lighting, or styles so wild novel compositions never collapse to nearest-neighbor copying) paired with **Reference Dropout** during training so the base generator stays strong even with zero references.
+2. **Unified Generation + Editing (`Source Image = Reference Slot #0`):**
+   - One single **`Gen-Image`** sidecar handles every visual workflow through the exact same reference slots:
+     - **Pure generation:** `0` user references (optional `RDM-Lite` library references only).
+     - **Surgical or global photo editing:** `1` user source image in **Reference Slot #0** + **hard pixel-locked masking** outside the edit region so untouched pixels remain byte-clean.
+     - **Multi-image composition:** `2+` user references (subject + outfit + scene/style) attended jointly with `<g>` layout/instance masks.
+     - **Seamless multi-clip video continuation:** The final frames of Clip 1 feed directly into **Reference Slot #0** of Clip 2 alongside `<g>` camera/scene continuity.
+3. **Avoiding Brittle Fine-Tune Sweet Spots:**
+   - **Joint multi-regime training:** Mix base-generation replay with **real video frame pairs (`frame_t → frame_{t+k}`)** across varied aspect ratios, edit strengths, and mask coverage so editing never overfits to one rigid template or degrades text-to-image fidelity.
+   - **Adaptive `1–4` Step Flow/Consistency Inference:** Run **`1–2` steps** for mobile/interactive previews and **`4–8` steps** for complex multi-subject scenes, with **`Perception Core` closed-loop verification** checking anatomy, typography, and scene constraints before returning the final result.
 
 ---
 
